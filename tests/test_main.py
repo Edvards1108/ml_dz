@@ -1,4 +1,6 @@
 import sys
+import uuid
+from datetime import datetime, timedelta
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent.parent / "src"))
@@ -20,6 +22,13 @@ from models.day4 import (
     TransactionProcessor,
     TransactionType,
     TransactionStatus,
+)
+from models.day5 import (
+    AuditLevel,
+    AuditLog,
+    AuditReporter,
+    RiskAnalyzer,
+    RiskLevel,
 )
 
 
@@ -384,6 +393,330 @@ def test_day4_ten_transactions_in_queue():
     print("Day 4 ten-transactions queue test passed")
 
 
+def test_day5_risk_analyzer_detects_each_factor():
+    day = datetime(2025, 1, 15, 12, 0)
+
+    large_analyzer = RiskAnalyzer()
+    large_tx = Transaction(
+        TransactionType.WITHDRAW, 100_000, "RUB", sender_id="ACC-LARGE"
+    )
+    large_tx.created_at = day
+    large_result = large_analyzer.assess(large_tx)
+    assert large_result.level == RiskLevel.HIGH
+    assert large_result.score == 3
+    assert large_result.reasons == [RiskAnalyzer.REASON_LARGE_AMOUNT]
+    assert large_result.blocked is True
+
+    currency_tx = Transaction(
+        TransactionType.WITHDRAW, 1200, "USD", sender_id="ACC-CURRENCY"
+    )
+    currency_tx.created_at = day
+    currency_result = RiskAnalyzer().assess(currency_tx)
+    assert currency_result.level == RiskLevel.HIGH
+    assert RiskAnalyzer.REASON_LARGE_AMOUNT in currency_result.reasons
+
+    frequent_analyzer = RiskAnalyzer()
+    frequent_results = []
+    for minute in range(3):
+        tx = Transaction(
+            TransactionType.WITHDRAW, 1000, "RUB", sender_id="ACC-FREQUENT"
+        )
+        tx.created_at = day + timedelta(minutes=minute)
+        frequent_results.append(frequent_analyzer.assess(tx))
+    assert [result.level for result in frequent_results] == [
+        RiskLevel.LOW,
+        RiskLevel.LOW,
+        RiskLevel.HIGH,
+    ]
+    assert frequent_results[2].reasons == [
+        RiskAnalyzer.REASON_FREQUENT_OPERATIONS
+    ]
+
+    new_analyzer = RiskAnalyzer()
+    first_transfer = Transaction(
+        TransactionType.TRANSFER,
+        1000,
+        "RUB",
+        sender_id="ACC-NEW",
+        recipient_id="RECIPIENT-NEW",
+    )
+    first_transfer.created_at = day
+    first_assessment = new_analyzer.assess(first_transfer)
+    assert first_assessment.level == RiskLevel.MEDIUM
+    assert first_assessment.score == 1
+    assert first_assessment.reasons == [RiskAnalyzer.REASON_NEW_RECIPIENT]
+    assert first_assessment.blocked is False
+    assert new_analyzer.assess(first_transfer) is first_assessment
+
+    second_transfer = Transaction(
+        TransactionType.TRANSFER,
+        1000,
+        "RUB",
+        sender_id="ACC-NEW",
+        recipient_id="RECIPIENT-NEW",
+    )
+    second_transfer.created_at = day + timedelta(minutes=15)
+    second_assessment = new_analyzer.assess(second_transfer)
+    assert second_assessment.level == RiskLevel.LOW
+    assert second_assessment.reasons == []
+
+    night_analyzer = RiskAnalyzer()
+    night_tx = Transaction(
+        TransactionType.WITHDRAW, 1000, "RUB", sender_id="ACC-NIGHT"
+    )
+    night_tx.created_at = datetime(2025, 1, 15, 0, 0)
+    night_assessment = night_analyzer.assess(night_tx)
+    assert night_assessment.level == RiskLevel.MEDIUM
+    assert night_assessment.reasons == [RiskAnalyzer.REASON_NIGHT_OPERATION]
+
+    morning_tx = Transaction(
+        TransactionType.WITHDRAW, 1000, "RUB", sender_id="ACC-MORNING"
+    )
+    morning_tx.created_at = datetime(2025, 1, 15, 5, 0)
+    assert night_analyzer.assess(morning_tx).level == RiskLevel.LOW
+
+    print("Day 5 risk analyzer tests passed")
+
+
+def test_day5_audit_log_levels_filter_and_file():
+    suffix = uuid.uuid4().hex
+    tests_dir = Path(__file__).parent
+    path = tests_dir / f"tmp_audit_{suffix}.jsonl"
+    another_path = tests_dir / f"tmp_audit_copy_{suffix}.jsonl"
+
+    try:
+        log = AuditLog(file_path=path)
+        first_time = datetime(2025, 1, 15, 10, 0)
+        second_time = first_time + timedelta(hours=1)
+
+        log.info(
+            "transaction_completed",
+            "Операция выполнена",
+            client_id="CL-1",
+            tx_id="TX-1",
+            timestamp=first_time,
+        )
+        log.warning(
+            "risk_assessment",
+            "Средний риск",
+            client_id="CL-1",
+            tx_id="TX-1",
+            details={"risk_level": "MEDIUM"},
+            timestamp=first_time + timedelta(minutes=1),
+        )
+        log.error(
+            "transaction_error",
+            "Недостаточно средств",
+            client_id="CL-2",
+            tx_id="TX-2",
+            details={"error": "Недостаточно средств"},
+            timestamp=second_time,
+        )
+        log.critical(
+            "risk_assessment",
+            "Операция заблокирована",
+            client_id="CL-1",
+            tx_id="TX-3",
+            details={"risk_level": "HIGH"},
+            timestamp=second_time + timedelta(minutes=1),
+        )
+
+        assert len(log) == 4
+        assert path.exists()
+        assert len(path.read_text(encoding="utf-8").splitlines()) == 4
+        assert len(log.filter(level=AuditLevel.WARNING)) == 1
+        assert len(log.filter(min_level=AuditLevel.ERROR)) == 2
+        assert len(log.filter(client_id="CL-1")) == 3
+        assert len(log.filter(tx_id="TX-1")) == 2
+        assert len(
+            log.filter(event="risk_assessment", min_level=AuditLevel.WARNING)
+        ) == 2
+        assert len(log.filter(since=second_time)) == 2
+        assert len(
+            log.filter(
+                since=first_time,
+                until=first_time + timedelta(minutes=1),
+            )
+        ) == 2
+
+        restored = AuditLog.load_from_file(path)
+        assert restored.all_records() == log.all_records()
+
+        restored.info("transaction_completed", "Ещё одна операция")
+        assert len(AuditLog(file_path=path)) == 5
+
+        memory_log = AuditLog()
+        memory_log.info("manual", "Сохранение из памяти")
+        memory_log.save_to_file(another_path)
+        assert AuditLog.load_from_file(another_path).all_records() == (
+            memory_log.all_records()
+        )
+    finally:
+        path.unlink(missing_ok=True)
+        another_path.unlink(missing_ok=True)
+
+    print("Day 5 audit log tests passed")
+
+
+def test_day5_bank_blocks_high_risk_and_builds_reports():
+    bank = Bank("Risk Bank")
+    alice = bank.add_client("Алиса", 30, pin="1111")
+    boris = bank.add_client("Борис", 35, pin="2222")
+    alice_account = bank.open_account(
+        alice.client_id, "BankAccount", balance=500_000.0, currency="RUB"
+    )
+    boris_account = bank.open_account(
+        boris.client_id, "BankAccount", balance=0.0, currency="RUB"
+    )
+    moment = datetime(2025, 1, 15, 12, 0)
+
+    first_tx = Transaction(
+        TransactionType.TRANSFER,
+        100.0,
+        "RUB",
+        sender_id=alice_account.account_id,
+        recipient_id=boris_account.account_id,
+    )
+    first_tx.created_at = moment
+    assert bank.process_transaction(first_tx) is True
+    assert first_tx.status == TransactionStatus.COMPLETED
+
+    second_tx = Transaction(
+        TransactionType.TRANSFER,
+        200.0,
+        "RUB",
+        sender_id=alice_account.account_id,
+        recipient_id=boris_account.account_id,
+    )
+    second_tx.created_at = moment + timedelta(minutes=1)
+    assert bank.process_transaction(second_tx) is True
+    assert second_tx.status == TransactionStatus.COMPLETED
+
+    frequent_tx = Transaction(
+        TransactionType.TRANSFER,
+        300.0,
+        "RUB",
+        sender_id=alice_account.account_id,
+        recipient_id=boris_account.account_id,
+    )
+    frequent_tx.created_at = moment + timedelta(minutes=2)
+    assert bank.process_transaction(frequent_tx) is False
+    assert frequent_tx.status == TransactionStatus.FAILED
+    assert frequent_tx.retry_count == 0
+    assert RiskAnalyzer.REASON_FREQUENT_OPERATIONS in frequent_tx.rejection_reason
+
+    large_tx = Transaction(
+        TransactionType.TRANSFER,
+        100_000.0,
+        "RUB",
+        sender_id=alice_account.account_id,
+        recipient_id=boris_account.account_id,
+    )
+    large_tx.created_at = moment + timedelta(minutes=15)
+    assert bank.process_transaction(large_tx) is False
+    assert large_tx.status == TransactionStatus.FAILED
+    assert large_tx.retry_count == 0
+    assert RiskAnalyzer.REASON_LARGE_AMOUNT in large_tx.rejection_reason
+
+    assert abs(alice_account._balance - 499_700.0) < 0.01
+    assert abs(boris_account._balance - 300.0) < 0.01
+
+    try:
+        bank.authenticate_client(alice.client_id, "0000")
+        assert False, "Неверный PIN должен приводить к AuthenticationError"
+    except AuthenticationError:
+        pass
+
+    failed_tx = Transaction(
+        TransactionType.WITHDRAW,
+        1000.0,
+        "RUB",
+        sender_id=boris_account.account_id,
+    )
+    failed_tx.created_at = moment + timedelta(hours=1)
+    assert bank.process_transaction(failed_tx) is False
+    assert failed_tx.status == TransactionStatus.PENDING
+    assert failed_tx.retry_count == 1
+    assert abs(boris_account._balance - 300.0) < 0.01
+
+    reporter = AuditReporter(bank.audit_log)
+    suspicious = reporter.suspicious_operations()
+    assert {record.tx_id for record in suspicious} == {
+        first_tx.tx_id,
+        frequent_tx.tx_id,
+        large_tx.tx_id,
+    }
+
+    profile = reporter.client_risk_profile(alice.client_id)
+    assert profile["operations_checked"] == 4
+    assert profile["suspicious_count"] == 3
+    assert profile["risk_counts"] == {"LOW": 1, "MEDIUM": 1, "HIGH": 2}
+    assert profile["highest_risk"] == "HIGH"
+    assert profile["reason_counts"] == {
+        RiskAnalyzer.REASON_NEW_RECIPIENT: 1,
+        RiskAnalyzer.REASON_FREQUENT_OPERATIONS: 1,
+        RiskAnalyzer.REASON_LARGE_AMOUNT: 1,
+    }
+
+    errors = reporter.error_statistics()
+    assert errors["total"] == 4
+    assert errors["by_level"] == {"ERROR": 2, "CRITICAL": 2}
+    assert errors["by_event"] == {
+        "risk_assessment": 2,
+        "authentication_failed": 1,
+        "transaction_error": 1,
+    }
+    assert sum(errors["by_reason"].values()) == 4
+    assert len(errors["by_reason"]) == 3
+    assert errors["by_reason"]["Операция заблокирована: высокий риск"] == 2
+
+    print("Day 5 bank risk blocking and reports tests passed")
+
+
+def test_day5_bank_process_queue_blocks_high_risk():
+    bank = Bank("Queue Risk Bank")
+    alice = bank.add_client("Алиса", 30, pin="1111")
+    boris = bank.add_client("Борис", 35, pin="2222")
+    sender = bank.open_account(
+        alice.client_id, "BankAccount", balance=500_000.0, currency="RUB"
+    )
+    recipient = bank.open_account(
+        boris.client_id, "BankAccount", balance=0.0, currency="RUB"
+    )
+
+    queue = TransactionQueue()
+    high_tx = Transaction(
+        TransactionType.TRANSFER,
+        100_000.0,
+        "RUB",
+        sender_id=sender.account_id,
+        recipient_id=recipient.account_id,
+        priority=0,
+    )
+    low_tx = Transaction(
+        TransactionType.DEPOSIT,
+        100.0,
+        "RUB",
+        recipient_id=recipient.account_id,
+        priority=1,
+    )
+    high_tx.created_at = datetime(2025, 1, 15, 12, 0)
+    low_tx.created_at = high_tx.created_at
+    queue.add(high_tx)
+    queue.add(low_tx)
+
+    processed = bank.process_queue(queue)
+    assert len(processed) == 2
+    assert high_tx.status == TransactionStatus.FAILED
+    assert high_tx.retry_count == 0
+    assert low_tx.status == TransactionStatus.COMPLETED
+    assert abs(sender._balance - 500_000.0) < 0.01
+    assert abs(recipient._balance - 100.0) < 0.01
+    assert queue.pending_count() == 0
+
+    print("Day 5 bank queue risk blocking test passed")
+
+
 if __name__ == "__main__":
     test_bank_account_active_frozen_and_negative_balance()
     test_savings_account()
@@ -395,4 +728,8 @@ if __name__ == "__main__":
     test_day4_transactions()
     test_queue_retries_then_fails()
     test_day4_ten_transactions_in_queue()
+    test_day5_risk_analyzer_detects_each_factor()
+    test_day5_audit_log_levels_filter_and_file()
+    test_day5_bank_blocks_high_risk_and_builds_reports()
+    test_day5_bank_process_queue_blocks_high_risk()
     print("\nВсе тесты пройдены!")

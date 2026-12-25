@@ -17,6 +17,8 @@ from .base import (
     InvalidOperationError,
 )
 from .day2 import SavingsAccount, PremiumAccount, InvestmentAccount
+from .day4 import Transaction, TransactionQueue, TransactionProcessor
+from .day5 import AuditLevel, AuditLog, RiskAnalyzer
 
 
 # === Исключения Дня 3 ===
@@ -105,11 +107,28 @@ class Bank:
         "InvestmentAccount": InvestmentAccount,
     }
 
-    def __init__(self, name: str = "Учебный Банк") -> None:
+    def __init__(
+        self,
+        name: str = "Учебный Банк",
+        risk_analyzer: Optional[RiskAnalyzer] = None,
+        audit_log: Optional[AuditLog] = None,
+    ) -> None:
         self.name = name
         self.clients: Dict[str, Client] = {}
         self.accounts: Dict[str, AbstractAccount] = {}
         self.suspicious_log: List[dict] = []
+        self._account_clients: Dict[str, str] = {}
+
+        self.audit_log = audit_log if audit_log is not None else AuditLog()
+        self.risk_analyzer = (
+            risk_analyzer if risk_analyzer is not None else RiskAnalyzer()
+        )
+        self.transaction_processor = TransactionProcessor(
+            self.accounts,
+            risk_analyzer=self.risk_analyzer,
+            audit_log=self.audit_log,
+            client_id_resolver=self._client_id_for_account,
+        )
 
     # ---------- Вспомогательные методы ----------
     def _is_night_time(self) -> bool:
@@ -129,6 +148,8 @@ class Bank:
         client_id: Optional[str],
         action: str,
         details: str,
+        level: AuditLevel = AuditLevel.WARNING,
+        event: str = "suspicious_activity",
     ) -> None:
         entry = {
             "timestamp": datetime.now().isoformat(),
@@ -139,6 +160,14 @@ class Bank:
         self.suspicious_log.append(entry)
         if client_id and client_id in self.clients:
             self.clients[client_id].mark_suspicious(f"{action}: {details}")
+
+        self.audit_log.log(
+            level,
+            event,
+            f"{action}: {details}",
+            client_id=client_id,
+            details={"action": action, "details": details},
+        )
 
     def _get_client(self, client_id: str) -> Client:
         client = self.clients.get(client_id)
@@ -151,6 +180,9 @@ class Bank:
         if account is None:
             raise InvalidOperationError(f"Счёт {account_id} не найден")
         return account
+
+    def _client_id_for_account(self, account_id: str) -> Optional[str]:
+        return self._account_clients.get(account_id)
 
     # ---------- Основные методы ----------
     def add_client(
@@ -188,6 +220,7 @@ class Bank:
         account = cls(**kwargs)
         self.accounts[account.account_id] = account
         client.account_numbers.append(account.account_id)
+        self._account_clients[account.account_id] = client_id
         return account
 
     def close_account(self, account_id: str) -> None:
@@ -233,6 +266,8 @@ class Bank:
                 client_id,
                 "блокировка",
                 "3 неверные попытки входа. Клиент заблокирован.",
+                level=AuditLevel.CRITICAL,
+                event="client_blocked",
             )
             raise ClientLockedError(
                 "Превышено количество попыток входа. Клиент заблокирован."
@@ -242,6 +277,8 @@ class Bank:
             client_id,
             "неудачная попытка входа",
             f"Неверный PIN. Осталось попыток: {remaining}",
+            level=AuditLevel.ERROR,
+            event="authentication_failed",
         )
         raise AuthenticationError(
             f"Неверный PIN. Осталось попыток: {remaining}"
@@ -291,6 +328,18 @@ class Bank:
             for aid in client.account_numbers
             if aid in self.accounts
         ]
+
+    def process_transaction(self, tx: Transaction) -> bool:
+        """Обработать транзакцию с контролем риска и аудитом."""
+        return self.transaction_processor.process(tx)
+
+    def process_queue(
+        self,
+        queue: TransactionQueue,
+        max_count: Optional[int] = None,
+    ) -> List[Transaction]:
+        """Обработать очередь через риск-контролируемый обработчик банка."""
+        return self.transaction_processor.process_queue(queue, max_count)
 
     def __str__(self) -> str:
         return (

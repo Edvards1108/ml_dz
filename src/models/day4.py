@@ -7,7 +7,7 @@ import heapq
 import uuid
 from datetime import datetime
 from enum import Enum
-from typing import Dict, List, Optional, Tuple
+from typing import TYPE_CHECKING, Callable, Dict, List, Optional, Set, Tuple
 
 from .base import (
     AccountStatus,
@@ -17,6 +17,9 @@ from .base import (
     InsufficientFundsError,
     InvalidOperationError,
 )
+
+if TYPE_CHECKING:
+    from .day5 import AuditLog, RiskAnalyzer, RiskAssessment
 
 
 class TransactionError(Exception):
@@ -169,9 +172,19 @@ class TransactionProcessor:
     EXTERNAL_COMMISSION_RATE = 0.01
     MAX_RETRIES = 2
 
-    def __init__(self, accounts: Dict[str, AbstractAccount]) -> None:
+    def __init__(
+        self,
+        accounts: Dict[str, AbstractAccount],
+        risk_analyzer: Optional[RiskAnalyzer] = None,
+        audit_log: Optional[AuditLog] = None,
+        client_id_resolver: Optional[Callable[[str], Optional[str]]] = None,
+    ) -> None:
         self.accounts = accounts
         self.error_log: List[dict] = []
+        self.risk_analyzer = risk_analyzer
+        self.audit_log = audit_log
+        self.client_id_resolver = client_id_resolver
+        self._reported_risk_tx_ids: Set[str] = set()
 
     def _log_error(self, tx: Transaction, error: str) -> None:
         self.error_log.append({
@@ -179,6 +192,57 @@ class TransactionProcessor:
             "tx_id": tx.tx_id,
             "error": error,
         })
+
+    def _get_client_id(self, tx: Transaction) -> Optional[str]:
+        if self.client_id_resolver is None:
+            return None
+        account_id = tx.sender_id or tx.recipient_id
+        if account_id is None:
+            return None
+        return self.client_id_resolver(account_id)
+
+    def _audit_risk_assessment(
+        self,
+        tx: Transaction,
+        assessment: RiskAssessment,
+    ) -> None:
+        if self.audit_log is None:
+            return
+
+        if assessment.blocked:
+            message = "Операция заблокирована: высокий риск"
+        else:
+            message = f"Оценка риска: {assessment.level.value}"
+
+        self.audit_log.log(
+            assessment.audit_level,
+            "risk_assessment",
+            message,
+            client_id=self._get_client_id(tx),
+            tx_id=tx.tx_id,
+            details=assessment.to_dict(),
+        )
+
+    def _audit_transaction_error(
+        self,
+        tx: Transaction,
+        error: Exception,
+        final: bool,
+    ) -> None:
+        if self.audit_log is None:
+            return
+
+        self.audit_log.error(
+            "transaction_error",
+            str(error),
+            client_id=self._get_client_id(tx),
+            tx_id=tx.tx_id,
+            details={
+                "error": str(error),
+                "attempt": tx.retry_count,
+                "final": final,
+            },
+        )
 
     def _convert(self, amount: float, from_cur: str, to_cur: str) -> float:
         if from_cur == to_cur:
@@ -201,6 +265,20 @@ class TransactionProcessor:
     def process(self, tx: Transaction) -> bool:
         tx.status = TransactionStatus.PROCESSING
         try:
+            if self.risk_analyzer is not None:
+                assessment = self.risk_analyzer.assess(tx)
+
+                if tx.tx_id not in self._reported_risk_tx_ids:
+                    self._audit_risk_assessment(tx, assessment)
+                    self._reported_risk_tx_ids.add(tx.tx_id)
+
+                if assessment.blocked:
+                    tx.mark_failed(
+                        "Операция заблокирована риск-анализом: "
+                        + ", ".join(assessment.reasons)
+                    )
+                    return False
+
             if tx.tx_type == TransactionType.DEPOSIT:
                 self._process_deposit(tx)
             elif tx.tx_type == TransactionType.WITHDRAW:
@@ -211,6 +289,20 @@ class TransactionProcessor:
                 raise TransactionError(f"Неизвестный тип транзакции: {tx.tx_type}")
 
             tx.mark_completed()
+
+            if self.audit_log is not None:
+                self.audit_log.info(
+                    "transaction_completed",
+                    f"Транзакция {tx.tx_id} выполнена",
+                    client_id=self._get_client_id(tx),
+                    tx_id=tx.tx_id,
+                    details={
+                        "tx_type": tx.tx_type.value,
+                        "amount": tx.amount,
+                        "currency": tx.currency,
+                    },
+                )
+
             return True
 
         except (AccountFrozenError, AccountClosedError, InsufficientFundsError,
@@ -218,10 +310,13 @@ class TransactionProcessor:
             tx.retry_count += 1
             if tx.retry_count <= self.MAX_RETRIES:
                 tx.status = TransactionStatus.PENDING
-                self._log_error(tx, f"Попытка {tx.retry_count}: {e}")
+                message = f"Попытка {tx.retry_count}: {e}"
+                self._log_error(tx, message)
+                self._audit_transaction_error(tx, e, final=False)
                 return False
             tx.mark_failed(str(e))
             self._log_error(tx, str(e))
+            self._audit_transaction_error(tx, e, final=True)
             return False
 
     def _process_deposit(self, tx: Transaction) -> None:
