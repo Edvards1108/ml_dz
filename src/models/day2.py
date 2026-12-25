@@ -31,6 +31,12 @@ class SavingsAccount(BankAccount):
         self._balance -= amount
         return self._balance
 
+    def can_withdraw(self, amount: float) -> bool:
+        """Учитывает минимальный остаток после снятия."""
+        self._check_status()
+        self._validate_amount(amount)
+        return amount <= self._balance - self.min_balance
+
     def apply_monthly_interest(self) -> float:
         """Начисляет месячные проценты на весь баланс."""
         self._check_status()
@@ -83,6 +89,15 @@ class PremiumAccount(BankAccount):
             )
         self._balance -= total_to_withdraw
         return self._balance
+
+    def can_withdraw(self, amount: float) -> bool:
+        """Учитывает фиксированную комиссию и лимит овердрафта."""
+        self._check_status()
+        self._validate_amount(amount)
+        return (
+            amount + self.commission
+            <= self._balance + self.overdraft_limit
+        )
 
     def get_account_info(self) -> dict:
         info = super().get_account_info()

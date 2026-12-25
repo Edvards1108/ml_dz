@@ -4,6 +4,9 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).parent.parent / "src"))
 
 from models import (
+    AccountFrozenError,
+    AccountStatus,
+    BankAccount,
     SavingsAccount,
     PremiumAccount,
     InvestmentAccount,
@@ -18,6 +21,48 @@ from models.day4 import (
     TransactionType,
     TransactionStatus,
 )
+
+
+def test_bank_account_active_frozen_and_negative_balance():
+    active = BankAccount("Активный клиент", balance=1000.0)
+    assert active.status == AccountStatus.ACTIVE
+    assert active.deposit(500.0) == 1500.0
+    assert active.withdraw(300.0) == 1200.0
+    assert active.can_withdraw(1200.0) is True
+    assert active.can_withdraw(1200.01) is False
+
+    frozen = BankAccount("Замороженный клиент", balance=500.0)
+    frozen.freeze()
+    assert frozen.status == AccountStatus.FROZEN
+
+    try:
+        frozen.deposit(100.0)
+        assert False, "Пополнение замороженного счёта должно быть запрещено"
+    except AccountFrozenError:
+        pass
+
+    try:
+        frozen.withdraw(100.0)
+        assert False, "Снятие с замороженного счёта должно быть запрещено"
+    except AccountFrozenError:
+        pass
+
+    frozen.unfreeze()
+    assert frozen.status == AccountStatus.ACTIVE
+
+    for account_class in (BankAccount, SavingsAccount, PremiumAccount, InvestmentAccount):
+        try:
+            account_class("Отрицательный баланс", balance=-1.0)
+            assert False, f"{account_class.__name__} принял отрицательный баланс"
+        except InvalidOperationError:
+            pass
+
+    premium = PremiumAccount(
+        "Премиум клиент", overdraft_limit=1000.0, commission=50.0, balance=0.0
+    )
+    assert premium.withdraw(100.0) == -150.0
+
+    print("BankAccount Day 1 tests passed")
 
 
 def test_savings_account():
@@ -62,6 +107,38 @@ def test_investment_account():
         pass
 
     print("InvestmentAccount tests passed")
+
+
+def test_multiple_accounts_of_each_type():
+    savings_accounts = [
+        SavingsAccount("Сберегательный 1", min_balance=100, monthly_rate=0.01, balance=500),
+        SavingsAccount("Сберегательный 2", min_balance=200, monthly_rate=0.02, balance=1000),
+    ]
+    assert abs(savings_accounts[0].apply_monthly_interest() - 5.0) < 0.01
+    assert abs(savings_accounts[0].withdraw(200) - 305.0) < 0.01
+    assert abs(savings_accounts[1].apply_monthly_interest() - 20.0) < 0.01
+    assert abs(savings_accounts[1].withdraw(820) - 200.0) < 0.01
+
+    premium_accounts = [
+        PremiumAccount("Премиум 1", overdraft_limit=1000, commission=50, balance=200),
+        PremiumAccount("Премиум 2", overdraft_limit=5000, commission=100, balance=1000),
+    ]
+    assert abs(premium_accounts[0].withdraw(500) - (-350.0)) < 0.01
+    assert abs(premium_accounts[1].withdraw(1500) - (-600.0)) < 0.01
+
+    investment_accounts = [
+        InvestmentAccount("Инвестор 1", balance=1000),
+        InvestmentAccount("Инвестор 2", balance=2000),
+    ]
+    investment_accounts[0].invest("stocks", 400)
+    investment_accounts[0].invest("etf", 300)
+    investment_accounts[1].invest("bonds", 500)
+    assert investment_accounts[0].portfolio["stocks"] == 400
+    assert investment_accounts[1].portfolio["bonds"] == 500
+    assert investment_accounts[0]._balance == 300
+    assert investment_accounts[1]._balance == 1500
+
+    print("Multiple accounts of each type tests passed")
 
 
 def test_day3_client_and_bank():
@@ -115,6 +192,44 @@ def test_day3_client_and_bank():
     Bank.FORCE_NIGHT = False
 
     print("Day 3 Client/Bank tests passed")
+
+
+def test_processor_respects_account_withdrawal_rules():
+    savings = SavingsAccount(
+        "Сберегательный", min_balance=100, balance=500.0
+    )
+    assert savings.can_withdraw(400.0) is True
+    assert savings.can_withdraw(400.01) is False
+
+    savings_processor = TransactionProcessor({savings.account_id: savings})
+    savings_tx = Transaction(
+        TransactionType.WITHDRAW,
+        400.0,
+        "RUB",
+        sender_id=savings.account_id,
+    )
+    assert savings_processor.process(savings_tx) is True
+    assert savings_tx.status == TransactionStatus.COMPLETED
+    assert abs(savings._balance - 100.0) < 0.01
+
+    premium = PremiumAccount(
+        "Премиум", overdraft_limit=1000.0, commission=50.0, balance=0.0
+    )
+    assert premium.can_withdraw(950.0) is True
+    assert premium.can_withdraw(951.0) is False
+
+    premium_processor = TransactionProcessor({premium.account_id: premium})
+    premium_tx = Transaction(
+        TransactionType.WITHDRAW,
+        950.0,
+        "RUB",
+        sender_id=premium.account_id,
+    )
+    assert premium_processor.process(premium_tx) is True
+    assert premium_tx.status == TransactionStatus.COMPLETED
+    assert abs(premium._balance - (-1000.0)) < 0.01
+
+    print("Processor account withdrawal rules tests passed")
 
 
 def test_day4_transactions():
@@ -177,10 +292,107 @@ def test_day4_transactions():
     print("Day 4 Transaction tests passed")
 
 
+def test_queue_retries_then_fails():
+    account = BankAccount("Клиент без денег", balance=0.0)
+    queue = TransactionQueue()
+    processor = TransactionProcessor({account.account_id: account})
+
+    tx = Transaction(
+        TransactionType.WITHDRAW,
+        100.0,
+        "RUB",
+        sender_id=account.account_id,
+    )
+    queue.add(tx)
+    processed = processor.process_queue(queue)
+
+    assert processed == [tx]
+    assert tx.status == TransactionStatus.FAILED
+    assert tx.retry_count == processor.MAX_RETRIES + 1
+    assert len(processor.error_log) == tx.retry_count
+    assert queue.pending_count() == 0
+    assert queue.get_next() is None
+    print("Queue retry tests passed")
+
+
+def test_day4_ten_transactions_in_queue():
+    sender = BankAccount("Отправитель", account_id="ACC-A", balance=100000.0)
+    recipient = BankAccount("Получатель", account_id="ACC-B", balance=0.0)
+    queue = TransactionQueue()
+    processor = TransactionProcessor({
+        sender.account_id: sender,
+        recipient.account_id: recipient,
+    })
+
+    transactions = []
+    for index, amount in enumerate((100, 200, 300, 400, 500, 600)):
+        tx = Transaction(
+            TransactionType.TRANSFER,
+            amount,
+            "RUB",
+            sender_id=sender.account_id,
+            recipient_id=recipient.account_id,
+            priority=index,
+        )
+        transactions.append(tx)
+        queue.add(tx)
+
+    for amount, priority in ((100, 0), (200, 1)):
+        tx = Transaction(
+            TransactionType.DEPOSIT,
+            amount,
+            "RUB",
+            recipient_id=recipient.account_id,
+            priority=priority,
+        )
+        transactions.append(tx)
+        queue.add(tx)
+
+    tx = Transaction(
+        TransactionType.WITHDRAW,
+        50,
+        "RUB",
+        sender_id=sender.account_id,
+        priority=0,
+    )
+    transactions.append(tx)
+    queue.add(tx)
+
+    external_tx = Transaction(
+        TransactionType.EXTERNAL,
+        1000,
+        "RUB",
+        sender_id=sender.account_id,
+        recipient_id=recipient.account_id,
+        priority=2,
+    )
+    transactions.append(external_tx)
+    queue.add(external_tx)
+
+    assert len(transactions) == 10
+    assert len(queue.all_transactions()) == 10
+
+    processed = processor.process_queue(queue)
+    assert len(processed) == 10
+    assert all(t.status == TransactionStatus.COMPLETED for t in transactions)
+    assert queue.pending_count() == 0
+    assert queue.get_next() is None
+    assert abs(external_tx.commission - 10.0) < 0.01
+    assert abs(sender._balance - 96840.0) < 0.01
+    assert abs(recipient._balance - 3400.0) < 0.01
+
+    print("Day 4 ten-transactions queue test passed")
+
+
 if __name__ == "__main__":
+    test_bank_account_active_frozen_and_negative_balance()
     test_savings_account()
     test_premium_account()
     test_investment_account()
+    test_multiple_accounts_of_each_type()
     test_day3_client_and_bank()
+    test_processor_respects_account_withdrawal_rules()
     test_day4_transactions()
+    test_queue_retries_then_fails()
+    test_day4_ten_transactions_in_queue()
     print("\nВсе тесты пройдены!")

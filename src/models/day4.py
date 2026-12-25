@@ -17,7 +17,6 @@ from .base import (
     InsufficientFundsError,
     InvalidOperationError,
 )
-from .day2 import PremiumAccount
 
 
 class TransactionError(Exception):
@@ -197,10 +196,7 @@ class TransactionProcessor:
 
     def _can_withdraw(self, account: AbstractAccount, amount: float) -> bool:
         self._check_account_available(account)
-        if isinstance(account, PremiumAccount):
-            available = account._balance + account.overdraft_limit
-            return amount <= available
-        return amount <= account._balance
+        return account.can_withdraw(amount)
 
     def process(self, tx: Transaction) -> bool:
         tx.status = TransactionStatus.PROCESSING
@@ -281,7 +277,7 @@ class TransactionProcessor:
         recipient.deposit(credit_amount)
 
     def process_queue(self, queue: TransactionQueue, max_count: Optional[int] = None) -> List[Transaction]:
-        """Обработать очередь (до max_count транзакций или все готовые)."""
+        """Обработать до max_count транзакций, повторяя неуспешные до MAX_RETRIES."""
         processed = []
         count = 0
         while True:
@@ -290,7 +286,12 @@ class TransactionProcessor:
             tx = queue.get_next()
             if tx is None:
                 break
-            self.process(tx)
+
+            while True:
+                success = self.process(tx)
+                if success or tx.status != TransactionStatus.PENDING:
+                    break
+
             processed.append(tx)
             count += 1
         return processed

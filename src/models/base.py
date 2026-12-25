@@ -51,6 +51,12 @@ class AbstractAccount(ABC):
     def get_account_info(self) -> dict:
         pass
 
+    def can_withdraw(self, amount: float) -> bool:
+        """Проверить, можно ли снять сумму по правилам счёта."""
+        self._check_status()
+        self._validate_amount(amount)
+        return amount <= self._balance
+
     def _check_status(self):
         if self.status == AccountStatus.FROZEN:
             raise AccountFrozenError(f"Счёт {self.account_id} заморожен")
@@ -67,6 +73,15 @@ class BankAccount(AbstractAccount):
     VALID_CURRENCIES = {"RUB", "USD", "EUR", "KZT", "CNY"}
 
     def __init__(self, owner: str, account_id: str = None, balance: float = 0.0, currency: str = "RUB"):
+        if (
+            isinstance(balance, bool)
+            or not isinstance(balance, (int, float))
+            or balance < 0
+        ):
+            raise InvalidOperationError(
+                "Начальный баланс должен быть неотрицательным числом"
+            )
+
         super().__init__(owner, account_id, balance)
         currency = currency.upper()
         if currency not in self.VALID_CURRENCIES:
