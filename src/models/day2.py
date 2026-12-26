@@ -17,6 +17,14 @@ class SavingsAccount(BankAccount):
         super().__init__(owner, account_id, balance, currency)
         if min_balance < 0:
             raise InvalidOperationError("Минимальный остаток не может быть отрицательным")
+        if (
+            isinstance(monthly_rate, bool)
+            or not isinstance(monthly_rate, (int, float))
+            or monthly_rate < 0
+        ):
+            raise InvalidOperationError(
+                "Месячная ставка не может быть отрицательной"
+            )
         self.min_balance = min_balance
         self.monthly_rate = monthly_rate
 
@@ -74,6 +82,20 @@ class PremiumAccount(BankAccount):
         currency: str = "RUB",
     ):
         super().__init__(owner, account_id, balance, currency)
+        if (
+            isinstance(overdraft_limit, bool)
+            or not isinstance(overdraft_limit, (int, float))
+            or overdraft_limit < 0
+        ):
+            raise InvalidOperationError(
+                "Лимит овердрафта не может быть отрицательным"
+            )
+        if (
+            isinstance(commission, bool)
+            or not isinstance(commission, (int, float))
+            or commission < 0
+        ):
+            raise InvalidOperationError("Комиссия не может быть отрицательной")
         self.overdraft_limit = overdraft_limit
         self.commission = commission
 

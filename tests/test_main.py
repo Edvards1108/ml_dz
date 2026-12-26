@@ -717,6 +717,62 @@ def test_day5_bank_process_queue_blocks_high_risk():
     print("Day 5 bank queue risk blocking test passed")
 
 
+def test_day2_parameter_validation():
+    for invalid_rate in (-0.01, True):
+        try:
+            SavingsAccount(
+                "Test", min_balance=100, monthly_rate=invalid_rate, balance=500
+            )
+            assert False, "Отрицательная или булева ставка должна быть отклонена"
+        except InvalidOperationError:
+            pass
+
+    savings = SavingsAccount(
+        "Test", min_balance=100, monthly_rate=0, balance=500
+    )
+    assert savings.apply_monthly_interest() == 0
+    assert savings._balance == 500
+
+    for invalid_parameters in (
+        {"commission": -1},
+        {"commission": True},
+        {"overdraft_limit": -1},
+        {"overdraft_limit": True},
+    ):
+        try:
+            PremiumAccount("Test", **invalid_parameters)
+            assert False, "Некорректные параметры PremiumAccount должны быть отклонены"
+        except InvalidOperationError:
+            pass
+
+    premium = PremiumAccount(
+        "Test", overdraft_limit=0, commission=0, balance=100
+    )
+    assert premium.overdraft_limit == 0
+    assert premium.commission == 0
+    assert premium.withdraw(50) == 50
+
+    print("Day 2 parameter validation tests passed")
+
+
+def test_bank_open_account_owner_cannot_be_overridden():
+    bank = Bank("Test Bank")
+    client = bank.add_client("Алиса", 30, pin="1111")
+
+    account = bank.open_account(
+        client.client_id,
+        "BankAccount",
+        balance=500,
+        owner="Другой человек",
+    )
+
+    assert account.owner == client.full_name
+    assert account.account_id in client.account_numbers
+    assert bank.accounts[account.account_id] is account
+
+    print("Bank open_account owner protection test passed")
+
+
 if __name__ == "__main__":
     test_bank_account_active_frozen_and_negative_balance()
     test_savings_account()
@@ -732,4 +788,6 @@ if __name__ == "__main__":
     test_day5_audit_log_levels_filter_and_file()
     test_day5_bank_blocks_high_risk_and_builds_reports()
     test_day5_bank_process_queue_blocks_high_risk()
+    test_day2_parameter_validation()
+    test_bank_open_account_owner_cannot_be_overridden()
     print("\nВсе тесты пройдены!")

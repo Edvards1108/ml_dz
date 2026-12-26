@@ -216,7 +216,10 @@ class Bank:
                 f"Доступны: {', '.join(self.ACCOUNT_TYPES.keys())}"
             )
 
-        kwargs.setdefault("owner", client.full_name)
+        # Владелец всегда определяется клиентом, которому открывают счёт.
+        # Значение owner из kwargs игнорируется, чтобы через него нельзя было
+        # записать счёт на другое лицо.
+        kwargs["owner"] = client.full_name
         account = cls(**kwargs)
         self.accounts[account.account_id] = account
         client.account_numbers.append(account.account_id)
