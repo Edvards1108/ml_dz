@@ -1,6 +1,22 @@
+import math
 import uuid
 from abc import ABC, abstractmethod
 from enum import Enum
+
+
+def _is_finite_number(value: object) -> bool:
+    """Вернуть True только для конечного int/float, не являющегося bool."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    try:
+        return math.isfinite(value)
+    except OverflowError:
+        return False
+
+
+def _same_numeric_value(left: float, right: float) -> bool:
+    """Сравнить числа в float-представлении, не теряя эффект округления."""
+    return float(left) == float(right)
 
 
 # === Исключения ===
@@ -55,7 +71,11 @@ class AbstractAccount(ABC):
         """Проверить, можно ли снять сумму по правилам счёта."""
         self._check_status()
         self._validate_amount(amount)
-        return amount <= self._balance
+        if amount > self._balance:
+            return False
+        return not _same_numeric_value(
+            self._balance - amount, self._balance
+        )
 
     def _check_status(self):
         if self.status == AccountStatus.FROZEN:
@@ -64,8 +84,10 @@ class AbstractAccount(ABC):
             raise AccountClosedError(f"Счёт {self.account_id} закрыт")
 
     def _validate_amount(self, amount: float):
-        if not isinstance(amount, (int, float)) or amount <= 0:
-            raise InvalidOperationError("Сумма должна быть положительным числом")
+        if not _is_finite_number(amount) or amount <= 0:
+            raise InvalidOperationError(
+                "Сумма должна быть конечным положительным числом"
+            )
 
 
 # === Базовый банковский счёт (День 1) ===
@@ -73,13 +95,9 @@ class BankAccount(AbstractAccount):
     VALID_CURRENCIES = {"RUB", "USD", "EUR", "KZT", "CNY"}
 
     def __init__(self, owner: str, account_id: str = None, balance: float = 0.0, currency: str = "RUB"):
-        if (
-            isinstance(balance, bool)
-            or not isinstance(balance, (int, float))
-            or balance < 0
-        ):
+        if not _is_finite_number(balance) or balance < 0:
             raise InvalidOperationError(
-                "Начальный баланс должен быть неотрицательным числом"
+                "Начальный баланс должен быть конечным неотрицательным числом"
             )
 
         super().__init__(owner, account_id, balance)
@@ -91,7 +109,16 @@ class BankAccount(AbstractAccount):
     def deposit(self, amount: float):
         self._check_status()
         self._validate_amount(amount)
-        self._balance += amount
+        new_balance = self._balance + amount
+        if not _is_finite_number(new_balance):
+            raise InvalidOperationError(
+                "Баланс после пополнения должен оставаться конечным числом"
+            )
+        if _same_numeric_value(new_balance, self._balance):
+            raise InvalidOperationError(
+                "Сумма слишком мала для изменения баланса"
+            )
+        self._balance = new_balance
         return self._balance
 
     def withdraw(self, amount: float):
@@ -101,7 +128,16 @@ class BankAccount(AbstractAccount):
             raise InsufficientFundsError(
                 f"Недостаточно средств. Баланс: {self._balance} {self.currency}, попытка снять: {amount}"
             )
-        self._balance -= amount
+        new_balance = self._balance - amount
+        if not _is_finite_number(new_balance):
+            raise InvalidOperationError(
+                "Баланс после снятия должен оставаться конечным числом"
+            )
+        if _same_numeric_value(new_balance, self._balance):
+            raise InvalidOperationError(
+                "Сумма слишком мала для изменения баланса"
+            )
+        self._balance = new_balance
         return self._balance
 
     def freeze(self):

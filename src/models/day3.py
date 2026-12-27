@@ -8,7 +8,7 @@ from __future__ import annotations
 import uuid
 from datetime import datetime
 from enum import Enum
-from typing import Dict, List, Optional, Type
+from typing import Callable, Dict, List, Optional, Type
 
 from .base import (
     AccountStatus,
@@ -112,12 +112,14 @@ class Bank:
         name: str = "Учебный Банк",
         risk_analyzer: Optional[RiskAnalyzer] = None,
         audit_log: Optional[AuditLog] = None,
+        clock: Optional[Callable[[], datetime]] = None,
     ) -> None:
         self.name = name
         self.clients: Dict[str, Client] = {}
         self.accounts: Dict[str, AbstractAccount] = {}
         self.suspicious_log: List[dict] = []
         self._account_clients: Dict[str, str] = {}
+        self._clock = clock if clock is not None else datetime.now
 
         self.audit_log = audit_log if audit_log is not None else AuditLog()
         self.risk_analyzer = (
@@ -128,20 +130,28 @@ class Bank:
             risk_analyzer=self.risk_analyzer,
             audit_log=self.audit_log,
             client_id_resolver=self._client_id_for_account,
+            clock=self._clock,
+            attempt_guard=self._check_transaction_night_restriction,
         )
 
     # ---------- Вспомогательные методы ----------
-    def _is_night_time(self) -> bool:
+    def _is_night_time(self, at: Optional[datetime] = None) -> bool:
         if self.FORCE_NIGHT:
             return True
-        hour = datetime.now().hour
+        moment = at if at is not None else self._clock()
+        hour = moment.hour
         return 0 <= hour < 5
 
-    def _check_night_restriction(self, operation: str) -> None:
-        if self._is_night_time():
+    def _check_night_restriction(
+        self, operation: str, at: Optional[datetime] = None
+    ) -> None:
+        if self._is_night_time(at):
             raise NightOperationError(
                 f"Операция '{operation}' запрещена с 00:00 до 05:00"
             )
+
+    def _check_transaction_night_restriction(self, at: datetime) -> None:
+        self._check_night_restriction("проведение транзакции", at=at)
 
     def _log_suspicious(
         self,
@@ -152,7 +162,7 @@ class Bank:
         event: str = "suspicious_activity",
     ) -> None:
         entry = {
-            "timestamp": datetime.now().isoformat(),
+            "timestamp": self._clock().isoformat(),
             "client_id": client_id,
             "action": action,
             "details": details,
@@ -221,6 +231,10 @@ class Bank:
         # записать счёт на другое лицо.
         kwargs["owner"] = client.full_name
         account = cls(**kwargs)
+        if account.account_id in self.accounts:
+            raise InvalidOperationError(
+                f"Счёт с номером {account.account_id} уже существует"
+            )
         self.accounts[account.account_id] = account
         client.account_numbers.append(account.account_id)
         self._account_clients[account.account_id] = client_id

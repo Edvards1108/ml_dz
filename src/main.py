@@ -110,7 +110,7 @@ def demo_day2() -> None:
 def demo_day3() -> None:
     print_section("ДЕМОНСТРАЦИЯ ДНЯ 3: Клиенты и банк")
 
-    bank = Bank("Демо-Банк")
+    bank = Bank("Демо-Банк", clock=lambda: datetime(2026, 1, 15, 12, 0))
     client = bank.add_client("Иван Иванов", age=30, pin="1111")
     card = bank.open_account(
         client.client_id, "BankAccount", balance=2000.0
@@ -210,7 +210,8 @@ def demo_day4() -> None:
 def demo_day5() -> None:
     print_section("ДЕМОНСТРАЦИЯ ДНЯ 5: Аудит и анализ рисков")
 
-    bank = Bank("Банк с риск-контролем")
+    risk_clock = {"now": datetime(2026, 1, 15, 12, 0)}
+    bank = Bank("Банк с риск-контролем", clock=lambda: risk_clock["now"])
     alice = bank.add_client("Алиса", 30, pin="1111")
     boris = bank.add_client("Борис", 35, pin="2222")
     sender = bank.open_account(
@@ -229,6 +230,7 @@ def demo_day5() -> None:
         recipient_id=recipient.account_id,
     )
     medium_tx.created_at = moment
+    risk_clock["now"] = moment
     result = bank.process_transaction(medium_tx)
     print("Небольшой перевод на новый счёт:")
     print("  выполнена:", result, "| статус:", medium_tx.status.value)
@@ -241,6 +243,7 @@ def demo_day5() -> None:
         recipient_id=recipient.account_id,
     )
     high_tx.created_at = moment + timedelta(minutes=2)
+    risk_clock["now"] = moment + timedelta(minutes=2)
     result = bank.process_transaction(high_tx)
     print("Крупный перевод:")
     print("  выполнена:", result, "| статус:", high_tx.status.value)

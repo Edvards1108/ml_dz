@@ -1,5 +1,8 @@
 import sys
 import uuid
+import csv
+import json
+from collections import Counter
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -30,6 +33,31 @@ from models.day5 import (
     RiskAnalyzer,
     RiskLevel,
 )
+from day6_demo import BankSimulation, SimulationReport
+from models.day7 import ReportBuilder
+
+
+class ManualClock:
+    """Часы для воспроизводимых тестов банковских операций."""
+
+    def __init__(self, initial: datetime) -> None:
+        self.now = initial
+
+    def __call__(self) -> datetime:
+        return self.now
+
+
+class SequenceClock(ManualClock):
+    """Часы, отдающие заранее заданные значения на следующие вызовы."""
+
+    def __init__(self, initial: datetime) -> None:
+        super().__init__(initial)
+        self.sequence = []
+
+    def __call__(self) -> datetime:
+        if self.sequence:
+            return self.sequence.pop(0)
+        return self.now
 
 
 def test_bank_account_active_frozen_and_negative_balance():
@@ -151,7 +179,9 @@ def test_multiple_accounts_of_each_type():
 
 
 def test_day3_client_and_bank():
-    bank = Bank("Test Bank")
+    bank = Bank(
+        "Test Bank", clock=ManualClock(datetime(2025, 1, 15, 12, 0))
+    )
 
     # Возраст < 18
     try:
@@ -242,7 +272,9 @@ def test_processor_respects_account_withdrawal_rules():
 
 
 def test_day4_transactions():
-    bank = Bank("Test Bank")
+    bank = Bank(
+        "Test Bank", clock=ManualClock(datetime(2025, 1, 15, 12, 0))
+    )
     c1 = bank.add_client("Алиса", 30, pin="1111")
     c2 = bank.add_client("Борис", 35, pin="2222")
 
@@ -559,7 +591,8 @@ def test_day5_audit_log_levels_filter_and_file():
 
 
 def test_day5_bank_blocks_high_risk_and_builds_reports():
-    bank = Bank("Risk Bank")
+    clock = ManualClock(datetime(2025, 1, 15, 12, 0))
+    bank = Bank("Risk Bank", clock=clock)
     alice = bank.add_client("Алиса", 30, pin="1111")
     boris = bank.add_client("Борис", 35, pin="2222")
     alice_account = bank.open_account(
@@ -578,6 +611,7 @@ def test_day5_bank_blocks_high_risk_and_builds_reports():
         recipient_id=boris_account.account_id,
     )
     first_tx.created_at = moment
+    clock.now = moment
     assert bank.process_transaction(first_tx) is True
     assert first_tx.status == TransactionStatus.COMPLETED
 
@@ -589,6 +623,7 @@ def test_day5_bank_blocks_high_risk_and_builds_reports():
         recipient_id=boris_account.account_id,
     )
     second_tx.created_at = moment + timedelta(minutes=1)
+    clock.now = moment + timedelta(minutes=1)
     assert bank.process_transaction(second_tx) is True
     assert second_tx.status == TransactionStatus.COMPLETED
 
@@ -600,6 +635,7 @@ def test_day5_bank_blocks_high_risk_and_builds_reports():
         recipient_id=boris_account.account_id,
     )
     frequent_tx.created_at = moment + timedelta(minutes=2)
+    clock.now = moment + timedelta(minutes=2)
     assert bank.process_transaction(frequent_tx) is False
     assert frequent_tx.status == TransactionStatus.FAILED
     assert frequent_tx.retry_count == 0
@@ -613,6 +649,7 @@ def test_day5_bank_blocks_high_risk_and_builds_reports():
         recipient_id=boris_account.account_id,
     )
     large_tx.created_at = moment + timedelta(minutes=15)
+    clock.now = moment + timedelta(minutes=15)
     assert bank.process_transaction(large_tx) is False
     assert large_tx.status == TransactionStatus.FAILED
     assert large_tx.retry_count == 0
@@ -634,6 +671,7 @@ def test_day5_bank_blocks_high_risk_and_builds_reports():
         sender_id=boris_account.account_id,
     )
     failed_tx.created_at = moment + timedelta(hours=1)
+    clock.now = moment + timedelta(hours=1)
     assert bank.process_transaction(failed_tx) is False
     assert failed_tx.status == TransactionStatus.PENDING
     assert failed_tx.retry_count == 1
@@ -674,7 +712,10 @@ def test_day5_bank_blocks_high_risk_and_builds_reports():
 
 
 def test_day5_bank_process_queue_blocks_high_risk():
-    bank = Bank("Queue Risk Bank")
+    bank = Bank(
+        "Queue Risk Bank",
+        clock=ManualClock(datetime(2025, 1, 15, 12, 0)),
+    )
     alice = bank.add_client("Алиса", 30, pin="1111")
     boris = bank.add_client("Борис", 35, pin="2222")
     sender = bank.open_account(
@@ -756,7 +797,9 @@ def test_day2_parameter_validation():
 
 
 def test_bank_open_account_owner_cannot_be_overridden():
-    bank = Bank("Test Bank")
+    bank = Bank(
+        "Test Bank", clock=ManualClock(datetime(2025, 1, 15, 12, 0))
+    )
     client = bank.add_client("Алиса", 30, pin="1111")
 
     account = bank.open_account(
@@ -771,6 +814,771 @@ def test_bank_open_account_owner_cannot_be_overridden():
     assert bank.accounts[account.account_id] is account
 
     print("Bank open_account owner protection test passed")
+
+
+def test_day6_complex_demo_counts_and_reports():
+    simulation = BankSimulation()
+    assert len(simulation.bank.clients) == 8
+    assert len(simulation.bank.accounts) == 12
+    assert len(simulation.transactions) == 40
+    assert len(simulation.queue.all_transactions()) == 40
+    assert len(
+        simulation.bank.audit_log.filter(event="transaction_enqueued")
+    ) == 40
+
+    report = simulation.run()
+    assert isinstance(report, SimulationReport)
+
+    stats = report.transaction_statistics
+    assert stats["total"] == 40
+    assert stats["completed"] == 30
+    assert stats["failed"] == 10
+    assert stats["pending"] == 0
+    assert stats["suspicious"] == 9
+    assert stats["blocked"] == 5
+    assert sum(stats["by_status"].values()) == 40
+    assert sum(stats["by_type"].values()) == 40
+
+    assert len(simulation.processed) == 40
+    assert simulation.queue.pending_count() == 0
+    assert len(simulation.balance_history) == 41
+    assert all(
+        tx.status in (TransactionStatus.COMPLETED, TransactionStatus.FAILED)
+        for tx in simulation.processed
+    )
+
+    risk_levels = Counter(
+        record.details.get("risk_level")
+        for record in simulation.bank.audit_log.filter(
+            event="risk_assessment"
+        )
+    )
+    assert risk_levels["LOW"] == 30
+    assert risk_levels["MEDIUM"] == 4
+    assert risk_levels["HIGH"] == 5
+
+    assert len(report.top_clients) == 3
+    totals = [total for _, total in report.top_clients]
+    assert totals == sorted(totals, reverse=True)
+    assert report.top_clients == simulation.get_top_clients(3)
+    assert report.total_balance == simulation.bank.get_total_balance()
+
+    print("Day 6 complex demo and report tests passed")
+
+
+def test_day6_client_scenario():
+    simulation = BankSimulation()
+    simulation.run()
+
+    client = simulation.clients[0]
+    scenario = simulation.client_scenario(client.client_id)
+    account_ids = {
+        account.account_id for account in scenario["accounts"]
+    }
+
+    assert scenario["client"] is client
+    assert len(account_ids) == 2
+    assert scenario["accounts"] == simulation.bank.get_client_accounts(
+        client.client_id
+    )
+
+    history = scenario["history"]
+    assert history
+    assert all(
+        tx.sender_id in account_ids or tx.recipient_id in account_ids
+        for tx in history
+    )
+    assert any(tx.status == TransactionStatus.COMPLETED for tx in history)
+    assert any(tx.status == TransactionStatus.FAILED for tx in history)
+
+    suspicious = scenario["suspicious_operations"]
+    assert suspicious
+    assert all(
+        record.client_id == client.client_id
+        and record.event == "risk_assessment"
+        for record in suspicious
+    )
+
+    print("Day 6 client scenario tests passed")
+
+
+def test_day7_reports_exports_and_charts():
+    simulation = BankSimulation()
+    simulation.run()
+    output_dir = Path(__file__).parent
+    json_path = output_dir / f"tmp_day7_{uuid.uuid4().hex}.json"
+
+    try:
+        builder = ReportBuilder(simulation, output_dir=output_dir)
+        client = simulation.clients[0]
+
+        client_text = builder.build_client_report(client.client_id)
+        bank_text = builder.build_bank_report()
+        risk_text = builder.build_risk_report()
+
+        assert "ОТЧЁТ ПО КЛИЕНТУ" in client_text
+        assert client.full_name in client_text
+        assert "ОТЧЁТ ПО БАНКУ" in bank_text
+        assert "Всего транзакций: 40" in bank_text
+        assert "ОТЧЁТ ПО РИСКАМ" in risk_text
+        assert len(builder.build_all_text_reports()) == 3
+
+        json_path = builder.export_to_json(json_path)
+        payload = json.loads(json_path.read_text(encoding="utf-8"))
+        assert payload["bank_report"]["clients_count"] == 8
+        bank_stats = payload["bank_report"]["transaction_statistics"]
+        assert bank_stats["completed"] == 30
+        assert bank_stats["suspicious"] == 9
+        assert payload["risk_report"]["risk_levels"]["HIGH"] == 5
+        assert payload["risk_report"]["blocked_count"] == 5
+        assert len(payload["client_reports"]) == 8
+        client_history = payload["client_reports"][client.client_id]["history"]
+        expected_history = simulation.client_scenario(client.client_id)["history"]
+        assert len(client_history) == len(expected_history)
+
+        csv_paths = builder.export_to_csv(output_dir)
+        by_name = {path.name: path for path in csv_paths}
+        assert set(by_name) == {
+            "clients.csv",
+            "accounts.csv",
+            "transactions.csv",
+            "risks.csv",
+        }
+
+        with by_name["clients.csv"].open(encoding="utf-8", newline="") as stream:
+            assert len(list(csv.DictReader(stream))) == 8
+        with by_name["accounts.csv"].open(encoding="utf-8", newline="") as stream:
+            assert len(list(csv.DictReader(stream))) == 12
+        with by_name["transactions.csv"].open(encoding="utf-8", newline="") as stream:
+            assert len(list(csv.DictReader(stream))) == 40
+        with by_name["risks.csv"].open(encoding="utf-8", newline="") as stream:
+            assert len(list(csv.DictReader(stream))) == 39
+
+        chart_paths = builder.save_charts(output_dir)
+        assert len(chart_paths) == 5
+        assert {path.name for path in chart_paths} == {
+            "account_types_pie.png",
+            "transaction_statuses_bar.png",
+            "balance_history_line.png",
+            "risk_levels_pie.png",
+            "risk_reasons_bar.png",
+        }
+        for path in chart_paths:
+            content = path.read_bytes()
+            assert len(content) > 1000
+            assert content[:8] == b"\x89PNG\r\n\x1a\n"
+    finally:
+        json_path.unlink(missing_ok=True)
+        for filename in (
+            "clients.csv",
+            "accounts.csv",
+            "transactions.csv",
+            "risks.csv",
+            "account_types_pie.png",
+            "transaction_statuses_bar.png",
+            "balance_history_line.png",
+            "risk_levels_pie.png",
+            "risk_reasons_bar.png",
+        ):
+            (output_dir / filename).unlink(missing_ok=True)
+
+    print("Day 7 reports, export and chart tests passed")
+
+
+def test_processor_does_not_reexecute_terminal_or_early_delayed():
+    now = datetime(2025, 1, 15, 12, 0)
+    clock = ManualClock(now)
+    account = BankAccount("Test", balance=100.0)
+    processor = TransactionProcessor(
+        {account.account_id: account}, clock=clock
+    )
+
+    deposit = Transaction(
+        TransactionType.DEPOSIT,
+        50.0,
+        "RUB",
+        recipient_id=account.account_id,
+    )
+    assert processor.process(deposit) is True
+    assert account._balance == 150.0
+    assert processor.process(deposit) is False
+    assert account._balance == 150.0
+    assert deposit.status == TransactionStatus.COMPLETED
+
+    for final_status in (
+        TransactionStatus.CANCELLED,
+        TransactionStatus.FAILED,
+        TransactionStatus.PROCESSING,
+    ):
+        tx = Transaction(
+            TransactionType.DEPOSIT,
+            10.0,
+            "RUB",
+            recipient_id=account.account_id,
+        )
+        tx.status = final_status
+        assert processor.process(tx) is False
+        assert tx.status == final_status
+        assert account._balance == 150.0
+
+    queue = TransactionQueue()
+    cancelled = Transaction(
+        TransactionType.DEPOSIT,
+        20.0,
+        "RUB",
+        recipient_id=account.account_id,
+    )
+    queue.add(cancelled)
+    assert queue.cancel(cancelled.tx_id) is True
+    assert processor.process(cancelled) is False
+    assert cancelled.status == TransactionStatus.CANCELLED
+    assert account._balance == 150.0
+
+    delayed = Transaction(
+        TransactionType.DEPOSIT,
+        25.0,
+        "RUB",
+        recipient_id=account.account_id,
+        delayed_until=now + timedelta(minutes=5),
+    )
+    assert processor.process(delayed) is False
+    assert delayed.status == TransactionStatus.DELAYED
+    assert account._balance == 150.0
+
+    clock.now = now + timedelta(minutes=5)
+    assert processor.process(delayed) is True
+    assert delayed.status == TransactionStatus.COMPLETED
+    assert account._balance == 175.0
+
+    print("Processor status and delayed guard tests passed")
+
+
+def test_processor_transfer_is_atomic_and_rolls_back():
+    clock = ManualClock(datetime(2025, 1, 15, 12, 0))
+
+    # При конвертации в RUB положительная сумма округляется до нуля.
+    sender = BankAccount(
+        "Отправитель KZT", balance=5e-324, currency="KZT"
+    )
+    recipient = BankAccount(
+        "Получатель RUB", balance=1.0, currency="RUB"
+    )
+    initial_sender_balance = sender._balance
+    queue = TransactionQueue()
+    processor = TransactionProcessor(
+        {sender.account_id: sender, recipient.account_id: recipient},
+        clock=clock,
+    )
+    tx = Transaction(
+        TransactionType.TRANSFER,
+        5e-324,
+        "KZT",
+        sender_id=sender.account_id,
+        recipient_id=recipient.account_id,
+    )
+    queue.add(tx)
+    processor.process_queue(queue)
+
+    assert tx.status == TransactionStatus.FAILED
+    assert sender._balance == initial_sender_balance
+    assert recipient._balance == 1.0
+
+    class FailingRecipient(BankAccount):
+        def deposit(self, amount):
+            raise RuntimeError("Тестовый сбой зачисления")
+
+    premium_sender = PremiumAccount(
+        "Премиум отправитель",
+        overdraft_limit=1000.0,
+        commission=10.0,
+        balance=100.0,
+    )
+    failing_recipient = FailingRecipient("Получатель", balance=0.0)
+    rollback_processor = TransactionProcessor(
+        {
+            premium_sender.account_id: premium_sender,
+            failing_recipient.account_id: failing_recipient,
+        },
+        clock=clock,
+    )
+    failed_transfer = Transaction(
+        TransactionType.TRANSFER,
+        50.0,
+        "RUB",
+        sender_id=premium_sender.account_id,
+        recipient_id=failing_recipient.account_id,
+    )
+    assert rollback_processor.process(failed_transfer) is False
+    assert failed_transfer.status == TransactionStatus.PENDING
+    assert premium_sender._balance == 100.0
+    assert failing_recipient._balance == 0.0
+    assert rollback_processor.process(failed_transfer) is False
+    assert rollback_processor.process(failed_transfer) is False
+    assert failed_transfer.status == TransactionStatus.FAILED
+    assert premium_sender._balance == 100.0
+    assert failing_recipient._balance == 0.0
+
+    print("Processor atomic transfer tests passed")
+
+
+def test_bank_night_restriction_for_transactions():
+    noon = datetime(2025, 1, 15, 12, 0)
+    night = datetime(2025, 1, 15, 1, 30)
+    clock = ManualClock(noon)
+    bank = Bank("Night Bank", clock=clock)
+    client = bank.add_client("Клиент", 30, pin="1111")
+    account = bank.open_account(
+        client.client_id, "BankAccount", balance=100.0
+    )
+
+    clock.now = night
+    deposit = Transaction(
+        TransactionType.DEPOSIT,
+        50.0,
+        "RUB",
+        recipient_id=account.account_id,
+    )
+    try:
+        bank.process_transaction(deposit)
+        assert False, "Ночью транзакция должна быть запрещена"
+    except NightOperationError:
+        pass
+    assert account._balance == 100.0
+    assert deposit.status == TransactionStatus.PENDING
+
+    queue = TransactionQueue()
+    queue.add(deposit)
+    try:
+        bank.process_queue(queue)
+        assert False, "Ночью очередь не должна исполняться"
+    except NightOperationError:
+        pass
+    assert account._balance == 100.0
+    assert deposit.status == TransactionStatus.PENDING
+    assert queue.pending_count() == 1
+
+    clock.now = noon
+    processed = bank.process_queue(queue)
+    assert processed == [deposit]
+    assert deposit.status == TransactionStatus.COMPLETED
+    assert account._balance == 150.0
+
+    clock.now = night
+    assert bank.process_queue(TransactionQueue()) == []
+
+    print("Bank night transaction restriction tests passed")
+
+
+def test_bank_night_guard_runs_on_every_queue_attempt():
+    noon = datetime(2025, 1, 15, 12, 0)
+    before_midnight = datetime(2025, 1, 15, 23, 59, 59)
+    midnight = datetime(2025, 1, 16, 0, 0, 0)
+    clock = SequenceClock(noon)
+    bank = Bank("Night Queue Bank", clock=clock)
+    client = bank.add_client("Клиент", 30, pin="1111")
+    account = bank.open_account(
+        client.client_id, "BankAccount", balance=100.0
+    )
+
+    deposit = Transaction(
+        TransactionType.DEPOSIT,
+        50.0,
+        "RUB",
+        recipient_id=account.account_id,
+    )
+    queue = TransactionQueue()
+    queue.add(deposit)
+    # get_next() ещё видит 23:59:59, а сама попытка уже приходится на полночь.
+    clock.sequence = [before_midnight, midnight]
+    try:
+        bank.process_queue(queue)
+        assert False, "Попытка после полуночи должна быть запрещена"
+    except NightOperationError:
+        pass
+    assert account._balance == 100.0
+    assert deposit.status == TransactionStatus.PENDING
+    assert queue.pending_count() == 1
+
+    processed = bank.process_queue(queue)
+    assert processed == [deposit]
+    assert account._balance == 150.0
+    assert deposit.status == TransactionStatus.COMPLETED
+
+    second_account = bank.open_account(
+        client.client_id, "BankAccount", balance=100.0
+    )
+    insufficient = Transaction(
+        TransactionType.WITHDRAW,
+        200.0,
+        "RUB",
+        sender_id=second_account.account_id,
+    )
+    retry_queue = TransactionQueue()
+    retry_queue.add(insufficient)
+    # Первая попытка днём не проходит по средствам, повтор — уже ночью.
+    clock.sequence = [before_midnight, before_midnight, midnight]
+    try:
+        bank.process_queue(retry_queue)
+        assert False, "Повтор после полуночи должен быть запрещён"
+    except NightOperationError:
+        pass
+    assert insufficient.retry_count == 1
+    assert insufficient.status == TransactionStatus.PENDING
+    assert retry_queue.pending_count() == 1
+    assert second_account._balance == 100.0
+
+    clock.now = noon
+    processed = bank.process_queue(retry_queue)
+    assert processed == [insufficient]
+    assert insufficient.status == TransactionStatus.FAILED
+    assert insufficient.retry_count == 3
+    assert second_account._balance == 100.0
+
+    print("Bank per-attempt night guard tests passed")
+
+
+def test_bank_duplicate_account_id_rejected_without_changes():
+    bank = Bank(
+        "Test Bank", clock=ManualClock(datetime(2025, 1, 15, 12, 0))
+    )
+    first = bank.add_client("Первый клиент", 30, pin="1111")
+    second = bank.add_client("Второй клиент", 31, pin="2222")
+
+    original = bank.open_account(
+        first.client_id,
+        "BankAccount",
+        account_id="DUP-01",
+        balance=100.0,
+    )
+    try:
+        bank.open_account(
+            second.client_id,
+            "BankAccount",
+            account_id="DUP-01",
+            balance=200.0,
+        )
+        assert False, "Повторный номер счёта должен быть отклонён"
+    except InvalidOperationError:
+        pass
+
+    assert bank.accounts["DUP-01"] is original
+    assert original.owner == first.full_name
+    assert first.account_numbers == ["DUP-01"]
+    assert second.account_numbers == []
+    assert bank._account_clients["DUP-01"] == first.client_id
+    assert bank.search_accounts("DUP-01") == [original]
+
+    print("Bank duplicate account id protection tests passed")
+
+
+def test_non_finite_and_bool_values_are_rejected():
+    invalid_numbers = (
+        float("nan"),
+        float("inf"),
+        float("-inf"),
+        True,
+        "100",
+    )
+    account = BankAccount("Test", balance=100.0)
+
+    for value in invalid_numbers:
+        for operation in (account.deposit, account.withdraw):
+            try:
+                operation(value)
+                assert False, "Некорректная сумма должна быть отклонена"
+            except InvalidOperationError:
+                pass
+            assert account._balance == 100.0
+
+        try:
+            BankAccount("Некорректный счёт", balance=value)
+            assert False, "Некорректный начальный баланс должен быть отклонён"
+        except InvalidOperationError:
+            pass
+
+        try:
+            SavingsAccount("Test", monthly_rate=value)
+            assert False, "Некорректная ставка должна быть отклонена"
+        except InvalidOperationError:
+            pass
+        try:
+            PremiumAccount("Test", commission=value)
+            assert False, "Некорректная комиссия должна быть отклонена"
+        except InvalidOperationError:
+            pass
+        try:
+            PremiumAccount("Test", overdraft_limit=value)
+            assert False, "Некорректный овердрафт должен быть отклонён"
+        except InvalidOperationError:
+            pass
+        try:
+            Transaction(
+                TransactionType.DEPOSIT,
+                value,
+                "RUB",
+                recipient_id=account.account_id,
+            )
+            assert False, "Некорректная сумма транзакции должна быть отклонена"
+        except InvalidOperationError:
+            pass
+
+    for bad_commission in (float("nan"), float("inf"), True, -1.0):
+        try:
+            Transaction(
+                TransactionType.DEPOSIT,
+                10.0,
+                "RUB",
+                recipient_id=account.account_id,
+                commission=bad_commission,
+            )
+            assert False, "Некорректная комиссия транзакции должна быть отклонена"
+        except InvalidOperationError:
+            pass
+
+    for bad_priority in (float("nan"), float("inf"), True, "high", None):
+        try:
+            Transaction(
+                TransactionType.DEPOSIT,
+                10.0,
+                "RUB",
+                recipient_id=account.account_id,
+                priority=bad_priority,
+            )
+            assert False, "Некорректный приоритет должен быть отклонён"
+        except InvalidOperationError:
+            pass
+
+    try:
+        Transaction(
+            TransactionType.DEPOSIT,
+            1e308,
+            "RUB",
+            recipient_id=account.account_id,
+            commission=1e308,
+        )
+        assert False, "Переполнение суммы с комиссией должно быть отклонено"
+    except InvalidOperationError:
+        pass
+
+    large_account = BankAccount("Большой баланс", balance=1e308)
+    try:
+        large_account.deposit(1e308)
+        assert False, "Переполнение баланса должно быть отклонено"
+    except InvalidOperationError:
+        pass
+    assert large_account._balance == 1e308
+
+    rounded_account = BankAccount("Округление", balance=1e20)
+    try:
+        rounded_account.withdraw(1.0)
+        assert False, "Сумма, не меняющая баланс, должна быть отклонена"
+    except InvalidOperationError:
+        pass
+    assert rounded_account._balance == 1e20
+
+    tiny_deposit_account = BankAccount("Малый остаток", balance=1.0)
+    try:
+        tiny_deposit_account.deposit(1e-20)
+        assert False, "Пополнение, не меняющее баланс, должно быть отклонено"
+    except InvalidOperationError:
+        pass
+    assert tiny_deposit_account._balance == 1.0
+
+    transfer_sender = BankAccount("Крупный отправитель", balance=1e20)
+    tiny_recipient = BankAccount("Получатель", balance=0.0)
+    rounding_processor = TransactionProcessor(
+        {
+            transfer_sender.account_id: transfer_sender,
+            tiny_recipient.account_id: tiny_recipient,
+        }
+    )
+    tiny_transfer = Transaction(
+        TransactionType.TRANSFER,
+        1.0,
+        "RUB",
+        sender_id=transfer_sender.account_id,
+        recipient_id=tiny_recipient.account_id,
+    )
+    assert rounding_processor.process(tiny_transfer) is False
+    assert transfer_sender._balance == 1e20
+    assert tiny_recipient._balance == 0.0
+
+    premium = PremiumAccount(
+        "Премиум",
+        overdraft_limit=1e308,
+        commission=1e308,
+        balance=1.0,
+    )
+    try:
+        premium.withdraw(1e308)
+        assert False, "Переполнение суммы списания должно быть отклонено"
+    except InvalidOperationError:
+        pass
+    assert premium._balance == 1.0
+
+    try:
+        PremiumAccount(
+            "Переполнение овердрафта",
+            overdraft_limit=1e308,
+            balance=1e308,
+        )
+        assert False, "Переполнение доступной суммы должно быть отклонено"
+    except InvalidOperationError:
+        pass
+
+    investment = InvestmentAccount(
+        "Большой портфель", balance=1e308
+    )
+    investment.invest("stocks", 1e308)
+    assert investment._balance == 0.0
+    try:
+        investment.project_yearly_growth(
+            {"stocks": 10.0, "bonds": 0.0, "etf": 0.0}
+        )
+        assert False, "Переполнение прогноза роста должно быть отклонено"
+    except InvalidOperationError:
+        pass
+
+    usd_sender = BankAccount(
+        "USD отправитель", balance=1000.0, currency="USD"
+    )
+    rub_recipient = BankAccount("RUB получатель", balance=0.0)
+    conversion_processor = TransactionProcessor(
+        {
+            usd_sender.account_id: usd_sender,
+            rub_recipient.account_id: rub_recipient,
+        }
+    )
+    huge_transfer = Transaction(
+        TransactionType.TRANSFER,
+        1e308,
+        "USD",
+        sender_id=usd_sender.account_id,
+        recipient_id=rub_recipient.account_id,
+    )
+    assert conversion_processor.process(huge_transfer) is False
+    assert usd_sender._balance == 1000.0
+    assert rub_recipient._balance == 0.0
+
+    print("Finite number validation tests passed")
+
+
+def test_risk_frequency_uses_attempt_time_and_deduplicates():
+    attempt_time = datetime(2025, 1, 15, 12, 0)
+    clock = ManualClock(attempt_time)
+    account = BankAccount("Test", balance=1000.0)
+    processor = TransactionProcessor(
+        {account.account_id: account},
+        risk_analyzer=RiskAnalyzer(),
+        clock=clock,
+    )
+    old_created_at = datetime(2025, 1, 1, 8, 0)
+    due_time = attempt_time - timedelta(seconds=1)
+
+    failed_tx = Transaction(
+        TransactionType.WITHDRAW,
+        5000.0,
+        "RUB",
+        sender_id=account.account_id,
+        delayed_until=due_time,
+    )
+    failed_tx.created_at = old_created_at
+    assert processor.process(failed_tx) is False
+    assert failed_tx.status == TransactionStatus.PENDING
+    assert processor.process(failed_tx) is False
+    assert failed_tx.status == TransactionStatus.PENDING
+    assert processor.process(failed_tx) is False
+    assert failed_tx.status == TransactionStatus.FAILED
+    assert account._balance == 1000.0
+
+    first_ok = Transaction(
+        TransactionType.WITHDRAW,
+        100.0,
+        "RUB",
+        sender_id=account.account_id,
+        delayed_until=due_time,
+    )
+    first_ok.created_at = old_created_at + timedelta(days=1)
+    assert processor.process(first_ok) is True
+    assert first_ok.status == TransactionStatus.COMPLETED
+    assert account._balance == 900.0
+
+    second = Transaction(
+        TransactionType.WITHDRAW,
+        100.0,
+        "RUB",
+        sender_id=account.account_id,
+        delayed_until=due_time,
+    )
+    second.created_at = old_created_at + timedelta(days=2)
+    assert processor.process(second) is False
+    assert second.status == TransactionStatus.FAILED
+    assert RiskAnalyzer.REASON_FREQUENT_OPERATIONS in second.rejection_reason
+    assert account._balance == 900.0
+
+    print("Risk timing and tx_id deduplication tests passed")
+
+
+def test_rounding_guards_for_large_and_integer_values():
+    investment = InvestmentAccount("Инвестор", balance=1e20)
+    investment.invest("stocks", 1e20)
+    assert investment._balance == 0.0
+    investment.deposit(1000.0)
+    try:
+        investment.invest("stocks", 1000.0)
+        assert False, "Сумма, не меняющая портфель, должна быть отклонена"
+    except InvalidOperationError:
+        pass
+    assert investment._balance == 1000.0
+    assert investment.portfolio["stocks"] == 1e20
+
+    portfolio = InvestmentAccount("Портфель", balance=1e308)
+    portfolio.invest("stocks", 1e308)
+    portfolio.deposit(1e308)
+    try:
+        portfolio.invest("bonds", 1e308)
+        assert False, "Переполнение стоимости портфеля должно быть отклонено"
+    except InvalidOperationError:
+        pass
+    assert portfolio.portfolio["bonds"] == 0.0
+    assert portfolio.get_account_info()["portfolio_total"] == 1e308
+
+    sender = BankAccount("Крупный целый остаток", balance=10**20 + 3)
+    recipient = BankAccount("Получатель", balance=0.0)
+    processor = TransactionProcessor(
+        {sender.account_id: sender, recipient.account_id: recipient}
+    )
+    transfer = Transaction(
+        TransactionType.TRANSFER,
+        1.0,
+        "RUB",
+        sender_id=sender.account_id,
+        recipient_id=recipient.account_id,
+    )
+    assert processor.process(transfer) is False
+    assert sender._balance == 10**20 + 3
+    assert recipient._balance == 0.0
+
+    before_deposit = sender._balance
+    try:
+        sender.deposit(1000.0)
+        assert False, "Пополнение с потерей точности должно быть отклонено"
+    except InvalidOperationError:
+        pass
+    assert sender._balance == before_deposit
+    assert sender.can_withdraw(1.0) is False
+
+    savings = SavingsAccount(
+        "Проценты", balance=1e20, monthly_rate=1e-20
+    )
+    try:
+        savings.apply_monthly_interest()
+        assert False, "Проценты, не меняющие баланс, должны быть отклонены"
+    except InvalidOperationError:
+        pass
+    assert savings._balance == 1e20
+
+    print("Rounding guard tests passed")
 
 
 if __name__ == "__main__":
@@ -790,4 +1598,15 @@ if __name__ == "__main__":
     test_day5_bank_process_queue_blocks_high_risk()
     test_day2_parameter_validation()
     test_bank_open_account_owner_cannot_be_overridden()
+    test_day6_complex_demo_counts_and_reports()
+    test_day6_client_scenario()
+    test_day7_reports_exports_and_charts()
+    test_processor_does_not_reexecute_terminal_or_early_delayed()
+    test_processor_transfer_is_atomic_and_rolls_back()
+    test_bank_night_restriction_for_transactions()
+    test_bank_duplicate_account_id_rejected_without_changes()
+    test_non_finite_and_bool_values_are_rejected()
+    test_risk_frequency_uses_attempt_time_and_deduplicates()
+    test_bank_night_guard_runs_on_every_queue_attempt()
+    test_rounding_guards_for_large_and_integer_values()
     print("\nВсе тесты пройдены!")

@@ -16,6 +16,7 @@ from .base import (
     AccountClosedError,
     InsufficientFundsError,
     InvalidOperationError,
+    _is_finite_number,
 )
 
 if TYPE_CHECKING:
@@ -60,8 +61,26 @@ class Transaction:
         priority: int = 0,
         delayed_until: Optional[datetime] = None,
     ) -> None:
-        if amount <= 0:
-            raise InvalidOperationError("Сумма транзакции должна быть положительной")
+        if not _is_finite_number(amount) or amount <= 0:
+            raise InvalidOperationError(
+                "Сумма транзакции должна быть конечным положительным числом"
+            )
+        if not _is_finite_number(commission) or commission < 0:
+            raise InvalidOperationError(
+                "Комиссия транзакции должна быть конечным неотрицательным числом"
+            )
+        if not _is_finite_number(amount + commission):
+            raise InvalidOperationError(
+                "Сумма транзакции с комиссией должна быть конечной"
+            )
+        if (
+            isinstance(priority, bool)
+            or not isinstance(priority, int)
+            or not _is_finite_number(priority)
+        ):
+            raise InvalidOperationError(
+                "Приоритет транзакции должен быть конечным целым числом"
+            )
 
         self.tx_id = f"TX-{uuid.uuid4().hex[:8].upper()}"
         self.tx_type = tx_type
@@ -79,7 +98,12 @@ class Transaction:
         self.retry_count = 0
 
     def total_amount(self) -> float:
-        return self.amount + self.commission
+        total = self.amount + self.commission
+        if not _is_finite_number(total):
+            raise InvalidOperationError(
+                "Сумма транзакции с комиссией должна быть конечной"
+            )
+        return total
 
     def mark_failed(self, reason: str) -> None:
         self.status = TransactionStatus.FAILED
@@ -122,6 +146,20 @@ class TransactionQueue:
         self._counter += 1
         self._by_id[tx.tx_id] = tx
 
+    def requeue(self, tx: Transaction) -> None:
+        """Вернуть извлечённую транзакцию в очередь без дублирования."""
+        if self._by_id.get(tx.tx_id) is not tx:
+            raise QueueError(f"Транзакция {tx.tx_id} не принадлежит очереди")
+        if tx.status not in (
+            TransactionStatus.PENDING,
+            TransactionStatus.DELAYED,
+        ):
+            raise QueueError("В очередь можно вернуть только ожидающую транзакцию")
+        if any(queued is tx for _, _, queued in self._heap):
+            return
+        heapq.heappush(self._heap, (tx.priority, self._counter, tx))
+        self._counter += 1
+
     def cancel(self, tx_id: str, reason: str = "Отменена") -> bool:
         tx = self._by_id.get(tx_id)
         if tx is None or tx.status not in (TransactionStatus.PENDING, TransactionStatus.DELAYED):
@@ -129,8 +167,8 @@ class TransactionQueue:
         tx.mark_cancelled(reason)
         return True
 
-    def get_next(self) -> Optional[Transaction]:
-        now = datetime.now()
+    def get_next(self, now: Optional[datetime] = None) -> Optional[Transaction]:
+        now = now if now is not None else datetime.now()
         delayed = []
         result = None
         while self._heap:
@@ -178,12 +216,16 @@ class TransactionProcessor:
         risk_analyzer: Optional[RiskAnalyzer] = None,
         audit_log: Optional[AuditLog] = None,
         client_id_resolver: Optional[Callable[[str], Optional[str]]] = None,
+        clock: Optional[Callable[[], datetime]] = None,
+        attempt_guard: Optional[Callable[[datetime], None]] = None,
     ) -> None:
         self.accounts = accounts
         self.error_log: List[dict] = []
         self.risk_analyzer = risk_analyzer
         self.audit_log = audit_log
         self.client_id_resolver = client_id_resolver
+        self._clock = clock if clock is not None else datetime.now
+        self._attempt_guard = attempt_guard
         self._reported_risk_tx_ids: Set[str] = set()
 
     def _log_error(self, tx: Transaction, error: str) -> None:
@@ -246,11 +288,17 @@ class TransactionProcessor:
 
     def _convert(self, amount: float, from_cur: str, to_cur: str) -> float:
         if from_cur == to_cur:
-            return amount
-        if from_cur not in self.EXCHANGE_RATES or to_cur not in self.EXCHANGE_RATES:
-            raise InvalidOperationError(f"Неподдерживаемая валюта: {from_cur} или {to_cur}")
-        in_rub = amount * self.EXCHANGE_RATES[from_cur]
-        return in_rub / self.EXCHANGE_RATES[to_cur]
+            result = amount
+        else:
+            if from_cur not in self.EXCHANGE_RATES or to_cur not in self.EXCHANGE_RATES:
+                raise InvalidOperationError(f"Неподдерживаемая валюта: {from_cur} или {to_cur}")
+            in_rub = amount * self.EXCHANGE_RATES[from_cur]
+            result = in_rub / self.EXCHANGE_RATES[to_cur]
+        if not _is_finite_number(result) or result <= 0:
+            raise InvalidOperationError(
+                "Сумма после конвертации должна быть конечной и положительной"
+            )
+        return result
 
     def _check_account_available(self, account: AbstractAccount) -> None:
         if account.status == AccountStatus.FROZEN:
@@ -263,10 +311,27 @@ class TransactionProcessor:
         return account.can_withdraw(amount)
 
     def process(self, tx: Transaction) -> bool:
+        attempt_time = self._clock()
+
+        # Повторный вызов не должен повторно менять балансы.
+        if tx.status not in (
+            TransactionStatus.PENDING,
+            TransactionStatus.DELAYED,
+        ):
+            return False
+
+        if tx.delayed_until is not None and tx.delayed_until > attempt_time:
+            tx.status = TransactionStatus.DELAYED
+            return False
+
+        # Банк передаёт сюда проверку ночного запрета для каждой попытки.
+        if self._attempt_guard is not None:
+            self._attempt_guard(attempt_time)
+
         tx.status = TransactionStatus.PROCESSING
         try:
             if self.risk_analyzer is not None:
-                assessment = self.risk_analyzer.assess(tx)
+                assessment = self.risk_analyzer.assess(tx, at=attempt_time)
 
                 if tx.tx_id not in self._reported_risk_tx_ids:
                     self._audit_risk_assessment(tx, assessment)
@@ -288,25 +353,9 @@ class TransactionProcessor:
             else:
                 raise TransactionError(f"Неизвестный тип транзакции: {tx.tx_type}")
 
-            tx.mark_completed()
-
-            if self.audit_log is not None:
-                self.audit_log.info(
-                    "transaction_completed",
-                    f"Транзакция {tx.tx_id} выполнена",
-                    client_id=self._get_client_id(tx),
-                    tx_id=tx.tx_id,
-                    details={
-                        "tx_type": tx.tx_type.value,
-                        "amount": tx.amount,
-                        "currency": tx.currency,
-                    },
-                )
-
-            return True
-
-        except (AccountFrozenError, AccountClosedError, InsufficientFundsError,
-                InvalidOperationError, TransactionError) as e:
+        except Exception as e:
+            # Любая ошибка исполнения должна вернуть транзакцию в PENDING/FAILED,
+            # а не оставить её навсегда в PROCESSING.
             tx.retry_count += 1
             if tx.retry_count <= self.MAX_RETRIES:
                 tx.status = TransactionStatus.PENDING
@@ -318,6 +367,23 @@ class TransactionProcessor:
             self._log_error(tx, str(e))
             self._audit_transaction_error(tx, e, final=True)
             return False
+
+        tx.mark_completed()
+
+        if self.audit_log is not None:
+            self.audit_log.info(
+                "transaction_completed",
+                f"Транзакция {tx.tx_id} выполнена",
+                client_id=self._get_client_id(tx),
+                tx_id=tx.tx_id,
+                details={
+                    "tx_type": tx.tx_type.value,
+                    "amount": tx.amount,
+                    "currency": tx.currency,
+                },
+            )
+
+        return True
 
     def _process_deposit(self, tx: Transaction) -> None:
         if not tx.recipient_id:
@@ -359,17 +425,32 @@ class TransactionProcessor:
         commission = 0.0
         if tx.tx_type == TransactionType.EXTERNAL:
             commission = tx.amount * self.EXTERNAL_COMMISSION_RATE
+            if not _is_finite_number(tx.amount + commission):
+                raise InvalidOperationError(
+                    "Сумма транзакции с комиссией должна быть конечной"
+                )
             tx.commission = commission
 
         total_to_debit = self._convert(tx.amount + commission, tx.currency, sender.currency)
+        credit_amount = self._convert(tx.amount, tx.currency, recipient.currency)
         if not self._can_withdraw(sender, total_to_debit):
             raise InsufficientFundsError(
                 f"Недостаточно средств (с учётом комиссии) на счёте {sender.account_id}"
             )
 
+        # Суммы обеих частей перевода уже рассчитаны и проверены.
+        # Баланс отправителя восстанавливаем, если зачисление всё же не удалось.
+        sender_balance_before = sender.get_account_info()["balance"]
         sender.withdraw(total_to_debit)
-        credit_amount = self._convert(tx.amount, tx.currency, recipient.currency)
-        recipient.deposit(credit_amount)
+        try:
+            recipient.deposit(credit_amount)
+        except Exception:
+            debited_amount = (
+                sender_balance_before - sender.get_account_info()["balance"]
+            )
+            if debited_amount > 0:
+                sender.deposit(debited_amount)
+            raise
 
     def process_queue(self, queue: TransactionQueue, max_count: Optional[int] = None) -> List[Transaction]:
         """Обработать до max_count транзакций, повторяя неуспешные до MAX_RETRIES."""
@@ -378,14 +459,24 @@ class TransactionProcessor:
         while True:
             if max_count is not None and count >= max_count:
                 break
-            tx = queue.get_next()
+            tx = queue.get_next(now=self._clock())
             if tx is None:
                 break
 
-            while True:
-                success = self.process(tx)
-                if success or tx.status != TransactionStatus.PENDING:
-                    break
+            try:
+                while True:
+                    success = self.process(tx)
+                    if success or tx.status != TransactionStatus.PENDING:
+                        break
+            except Exception:
+                # Например, ночной запрет перед очередной попыткой:
+                # возвращаем транзакцию в очередь и не теряем её.
+                if tx.status in (
+                    TransactionStatus.PENDING,
+                    TransactionStatus.DELAYED,
+                ):
+                    queue.requeue(tx)
+                raise
 
             processed.append(tx)
             count += 1

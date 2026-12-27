@@ -1,5 +1,11 @@
 from typing import Dict
-from .base import BankAccount, InvalidOperationError, InsufficientFundsError
+from .base import (
+    BankAccount,
+    InsufficientFundsError,
+    InvalidOperationError,
+    _is_finite_number,
+    _same_numeric_value,
+)
 
 
 # ==================== ДЕНЬ 2: Продвинутые типы счетов ====================
@@ -15,15 +21,13 @@ class SavingsAccount(BankAccount):
         currency: str = "RUB",
     ):
         super().__init__(owner, account_id, balance, currency)
-        if min_balance < 0:
-            raise InvalidOperationError("Минимальный остаток не может быть отрицательным")
-        if (
-            isinstance(monthly_rate, bool)
-            or not isinstance(monthly_rate, (int, float))
-            or monthly_rate < 0
-        ):
+        if not _is_finite_number(min_balance) or min_balance < 0:
             raise InvalidOperationError(
-                "Месячная ставка не может быть отрицательной"
+                "Минимальный остаток должен быть конечным неотрицательным числом"
+            )
+        if not _is_finite_number(monthly_rate) or monthly_rate < 0:
+            raise InvalidOperationError(
+                "Месячная ставка должна быть конечным неотрицательным числом"
             )
         self.min_balance = min_balance
         self.monthly_rate = monthly_rate
@@ -36,20 +40,46 @@ class SavingsAccount(BankAccount):
                 f"Нельзя опустить баланс ниже минимального остатка {self.min_balance} {self.currency}. "
                 f"Текущий баланс: {self._balance}"
             )
-        self._balance -= amount
+        new_balance = self._balance - amount
+        if not _is_finite_number(new_balance):
+            raise InvalidOperationError(
+                "Баланс после снятия должен оставаться конечным числом"
+            )
+        if _same_numeric_value(new_balance, self._balance):
+            raise InvalidOperationError(
+                "Сумма слишком мала для изменения баланса"
+            )
+        self._balance = new_balance
         return self._balance
 
     def can_withdraw(self, amount: float) -> bool:
         """Учитывает минимальный остаток после снятия."""
         self._check_status()
         self._validate_amount(amount)
-        return amount <= self._balance - self.min_balance
+        if amount > self._balance - self.min_balance:
+            return False
+        return not _same_numeric_value(
+            self._balance - amount, self._balance
+        )
 
     def apply_monthly_interest(self) -> float:
         """Начисляет месячные проценты на весь баланс."""
         self._check_status()
         interest = self._balance * self.monthly_rate
-        self._balance += interest
+        new_balance = self._balance + interest
+        if not _is_finite_number(new_balance):
+            raise InvalidOperationError(
+                "Баланс после начисления процентов должен оставаться конечным числом"
+            )
+        if (
+            self.monthly_rate > 0
+            and interest > 0
+            and _same_numeric_value(new_balance, self._balance)
+        ):
+            raise InvalidOperationError(
+                "Начисленные проценты слишком малы для изменения баланса"
+            )
+        self._balance = new_balance
         return interest
 
     def get_account_info(self) -> dict:
@@ -82,43 +112,82 @@ class PremiumAccount(BankAccount):
         currency: str = "RUB",
     ):
         super().__init__(owner, account_id, balance, currency)
-        if (
-            isinstance(overdraft_limit, bool)
-            or not isinstance(overdraft_limit, (int, float))
-            or overdraft_limit < 0
-        ):
+        if not _is_finite_number(overdraft_limit) or overdraft_limit < 0:
             raise InvalidOperationError(
-                "Лимит овердрафта не может быть отрицательным"
+                "Лимит овердрафта должен быть конечным неотрицательным числом"
             )
-        if (
-            isinstance(commission, bool)
-            or not isinstance(commission, (int, float))
-            or commission < 0
-        ):
-            raise InvalidOperationError("Комиссия не может быть отрицательной")
+        if not _is_finite_number(commission) or commission < 0:
+            raise InvalidOperationError(
+                "Комиссия должна быть конечным неотрицательным числом"
+            )
+        if not _is_finite_number(self._balance + overdraft_limit):
+            raise InvalidOperationError(
+                "Сумма баланса и лимита овердрафта должна быть конечной"
+            )
         self.overdraft_limit = overdraft_limit
         self.commission = commission
+
+    def deposit(self, amount: float):
+        self._check_status()
+        self._validate_amount(amount)
+        new_balance = self._balance + amount
+        if (
+            not _is_finite_number(new_balance)
+            or not _is_finite_number(new_balance + self.overdraft_limit)
+        ):
+            raise InvalidOperationError(
+                "Баланс с учётом овердрафта должен оставаться конечным числом"
+            )
+        return super().deposit(amount)
 
     def withdraw(self, amount: float):
         self._check_status()
         self._validate_amount(amount)
         total_to_withdraw = amount + self.commission
         available = self._balance + self.overdraft_limit
+        if not _is_finite_number(total_to_withdraw):
+            raise InvalidOperationError(
+                "Сумма списания с учётом комиссии должна быть конечной"
+            )
+        if not _is_finite_number(available):
+            raise InvalidOperationError(
+                "Доступная сумма с учётом овердрафта должна быть конечной"
+            )
         if total_to_withdraw > available:
             raise InsufficientFundsError(
                 f"Недостаточно средств с учётом овердрафта и комиссии. "
                 f"Доступно: {available:.2f}, требуется: {total_to_withdraw:.2f}"
             )
-        self._balance -= total_to_withdraw
+        new_balance = self._balance - total_to_withdraw
+        if not _is_finite_number(new_balance):
+            raise InvalidOperationError(
+                "Баланс после снятия должен оставаться конечным числом"
+            )
+        if _same_numeric_value(new_balance, self._balance):
+            raise InvalidOperationError(
+                "Сумма слишком мала для изменения баланса"
+            )
+        self._balance = new_balance
         return self._balance
 
     def can_withdraw(self, amount: float) -> bool:
         """Учитывает фиксированную комиссию и лимит овердрафта."""
         self._check_status()
         self._validate_amount(amount)
-        return (
-            amount + self.commission
-            <= self._balance + self.overdraft_limit
+        total_to_withdraw = amount + self.commission
+        available = self._balance + self.overdraft_limit
+        if not _is_finite_number(total_to_withdraw):
+            raise InvalidOperationError(
+                "Сумма списания с учётом комиссии должна быть конечной"
+            )
+        if not _is_finite_number(available):
+            raise InvalidOperationError(
+                "Доступная сумма с учётом овердрафта должна быть конечной"
+            )
+        if total_to_withdraw > available:
+            return False
+        return not _same_numeric_value(
+            self._balance - total_to_withdraw, self._balance
         )
 
     def get_account_info(self) -> dict:
@@ -167,8 +236,33 @@ class InvestmentAccount(BankAccount):
             )
         if amount > self._balance:
             raise InsufficientFundsError("Недостаточно средств на счёте для инвестиции")
-        self._balance -= amount
-        self.portfolio[asset_type] += amount
+        new_portfolio_value = self.portfolio[asset_type] + amount
+        if not _is_finite_number(new_portfolio_value):
+            raise InvalidOperationError(
+                "Сумма в портфеле должна оставаться конечным числом"
+            )
+        if _same_numeric_value(
+            new_portfolio_value, self.portfolio[asset_type]
+        ):
+            raise InvalidOperationError(
+                "Сумма слишком мала для изменения портфеля"
+            )
+        new_portfolio_total = sum(self.portfolio.values()) + amount
+        if not _is_finite_number(new_portfolio_total):
+            raise InvalidOperationError(
+                "Стоимость портфеля должна оставаться конечным числом"
+            )
+        new_balance = self._balance - amount
+        if not _is_finite_number(new_balance):
+            raise InvalidOperationError(
+                "Баланс после инвестирования должен оставаться конечным числом"
+            )
+        if _same_numeric_value(new_balance, self._balance):
+            raise InvalidOperationError(
+                "Сумма слишком мала для изменения баланса"
+            )
+        self._balance = new_balance
+        self.portfolio[asset_type] = new_portfolio_value
         return self.portfolio[asset_type]
 
     def project_yearly_growth(self, growth_rates: Dict[str, float]) -> float:
@@ -181,9 +275,15 @@ class InvestmentAccount(BankAccount):
             rate = growth_rates.get(asset)
             if rate is None:
                 raise InvalidOperationError(f"Не указана ставка для актива '{asset}'")
-            if rate < 0:
-                raise InvalidOperationError("Ставка не может быть отрицательной")
+            if not _is_finite_number(rate) or rate < 0:
+                raise InvalidOperationError(
+                    "Ставка должна быть конечным неотрицательным числом"
+                )
             total_growth += amount * rate
+        if not _is_finite_number(total_growth):
+            raise InvalidOperationError(
+                "Ожидаемый прирост должен быть конечным числом"
+            )
         return total_growth
 
     def withdraw(self, amount: float):
