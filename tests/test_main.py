@@ -419,6 +419,7 @@ def test_day4_ten_transactions_in_queue():
     assert queue.pending_count() == 0
     assert queue.get_next() is None
     assert abs(external_tx.commission - 10.0) < 0.01
+    assert abs(external_tx.total_amount() - 1010.0) < 0.01
     assert abs(sender._balance - 96840.0) < 0.01
     assert abs(recipient._balance - 3400.0) < 0.01
 
@@ -1581,6 +1582,350 @@ def test_rounding_guards_for_large_and_integer_values():
     print("Rounding guard tests passed")
 
 
+def test_transfer_rollback_restores_exact_premium_balance():
+    class RejectingRecipient(BankAccount):
+        def deposit(self, amount):
+            raise InvalidOperationError("Тестовый отказ зачисления")
+
+    sender = PremiumAccount(
+        "Премиум отправитель",
+        overdraft_limit=1000.0,
+        commission=50.0,
+        balance=0.1,
+    )
+    recipient = RejectingRecipient("Получатель", balance=0.0)
+    processor = TransactionProcessor(
+        {
+            sender.account_id: sender,
+            recipient.account_id: recipient,
+        },
+        clock=ManualClock(datetime(2025, 1, 15, 12, 0)),
+    )
+    tx = Transaction(
+        TransactionType.TRANSFER,
+        1.0,
+        "RUB",
+        sender_id=sender.account_id,
+        recipient_id=recipient.account_id,
+    )
+
+    assert processor.process(tx) is False
+    assert tx.status == TransactionStatus.PENDING
+    assert sender._balance == 0.1
+    assert recipient._balance == 0.0
+
+    print("Exact transfer rollback test passed")
+
+
+def test_explicit_transfer_commission_matches_debit_and_total():
+    sender = BankAccount("Отправитель", balance=100.0)
+    recipient = BankAccount("Получатель", balance=0.0)
+    processor = TransactionProcessor(
+        {
+            sender.account_id: sender,
+            recipient.account_id: recipient,
+        }
+    )
+    tx = Transaction(
+        TransactionType.TRANSFER,
+        10.0,
+        "RUB",
+        sender_id=sender.account_id,
+        recipient_id=recipient.account_id,
+        commission=2.0,
+    )
+    assert tx.total_amount() == 12.0
+    assert processor.process(tx) is True
+    assert tx.status == TransactionStatus.COMPLETED
+    assert tx.commission == 2.0
+    assert tx.total_amount() == 12.0
+    assert sender._balance == 88.0
+    assert recipient._balance == 10.0
+
+    for tx_type in (
+        TransactionType.DEPOSIT,
+        TransactionType.WITHDRAW,
+        TransactionType.EXTERNAL,
+    ):
+        try:
+            Transaction(
+                tx_type,
+                10.0,
+                "RUB",
+                sender_id=sender.account_id,
+                recipient_id=recipient.account_id,
+                commission=1.0,
+            )
+            assert False, "Лишняя комиссия должна быть отклонена при создании"
+        except InvalidOperationError:
+            pass
+
+    try:
+        Transaction(
+            TransactionType.TRANSFER,
+            1e16,
+            "RUB",
+            sender_id=sender.account_id,
+            recipient_id=recipient.account_id,
+            commission=1.0,
+        )
+        assert False, "Комиссия, теряющаяся при округлении, должна быть отклонена"
+    except InvalidOperationError:
+        pass
+
+    usd_sender = BankAccount(
+        "USD отправитель", balance=1e14, currency="USD"
+    )
+    usd_recipient = BankAccount(
+        "USD получатель", balance=0.0, currency="USD"
+    )
+    fx_processor = TransactionProcessor(
+        {
+            usd_sender.account_id: usd_sender,
+            usd_recipient.account_id: usd_recipient,
+        }
+    )
+    fx_transfer = Transaction(
+        TransactionType.TRANSFER,
+        7e15,
+        "RUB",
+        sender_id=usd_sender.account_id,
+        recipient_id=usd_recipient.account_id,
+        commission=1.0,
+    )
+    assert fx_transfer.total_amount() == 7e15 + 1.0
+    assert fx_processor.process(fx_transfer) is True
+    sender_loss = 1e14 - usd_sender._balance
+    recipient_gain = usd_recipient._balance
+    assert abs(recipient_gain - 7e15 / 90.0) < 1e-6
+    assert sender_loss > recipient_gain
+
+    huge_usd_sender = BankAccount(
+        "Крупный USD отправитель", balance=1e15, currency="USD"
+    )
+    huge_usd_recipient = BankAccount(
+        "USD получатель", balance=0.0, currency="USD"
+    )
+    guarded_processor = TransactionProcessor(
+        {
+            huge_usd_sender.account_id: huge_usd_sender,
+            huge_usd_recipient.account_id: huge_usd_recipient,
+        }
+    )
+    guarded_transfer = Transaction(
+        TransactionType.TRANSFER,
+        7e15,
+        "RUB",
+        sender_id=huge_usd_sender.account_id,
+        recipient_id=huge_usd_recipient.account_id,
+        commission=1.0,
+    )
+    assert guarded_processor.process(guarded_transfer) is False
+    assert huge_usd_sender._balance == 1e15
+    assert huge_usd_recipient._balance == 0.0
+
+    print("Explicit transfer commission tests passed")
+
+
+def test_night_rejection_is_audited_and_reported_as_suspicious():
+    noon = datetime(2025, 1, 15, 12, 0)
+    night = datetime(2025, 1, 15, 1, 30)
+    clock = ManualClock(noon)
+    bank = Bank("Night Audit Bank", clock=clock)
+    client = bank.add_client("Клиент", 30, pin="1111")
+    account = bank.open_account(
+        client.client_id, "BankAccount", balance=100.0
+    )
+    clock.now = night
+
+    deposit = Transaction(
+        TransactionType.DEPOSIT,
+        50.0,
+        "RUB",
+        recipient_id=account.account_id,
+    )
+    try:
+        bank.process_transaction(deposit)
+        assert False, "Ночная операция должна быть запрещена"
+    except NightOperationError:
+        pass
+
+    records = bank.audit_log.filter(tx_id=deposit.tx_id)
+    assert len(records) == 1
+    record = records[0]
+    assert record.event == "night_operation_blocked"
+    assert record.timestamp == night.isoformat()
+    assert record.client_id == client.client_id
+    assert deposit.tx_id in record.message
+    assert "ноч" in record.message.lower()
+    assert record.details["reason"] == "ночной запрет"
+    assert (
+        RiskAnalyzer.REASON_NIGHT_OPERATION in record.details["reasons"]
+    )
+
+    reporter = AuditReporter(bank.audit_log)
+    assert any(
+        item.tx_id == deposit.tx_id
+        for item in reporter.suspicious_operations()
+    )
+
+    queue = TransactionQueue()
+    queued = Transaction(
+        TransactionType.DEPOSIT,
+        25.0,
+        "RUB",
+        recipient_id=account.account_id,
+    )
+    queue.add(queued)
+    try:
+        bank.process_queue(queue)
+        assert False, "Ночная очередь должна быть запрещена"
+    except NightOperationError:
+        pass
+    queue_records = bank.audit_log.filter(tx_id=queued.tx_id)
+    assert len(queue_records) == 1
+    assert queue_records[0].event == "night_operation_blocked"
+    assert queue_records[0].timestamp == night.isoformat()
+    assert len(reporter.suspicious_operations()) == 2
+
+    print("Night rejection audit tests passed")
+
+
+def test_simulation_uses_scenario_time_for_processed_and_audit():
+    simulation = BankSimulation()
+    simulation.run()
+    by_id = {tx.tx_id: tx for tx in simulation.transactions}
+
+    for tx in simulation.processed:
+        assert tx.processed_at is not None
+        assert tx.processed_at == tx.created_at
+        assert tx.processed_at.date() == datetime(2026, 1, 15).date()
+
+    records = simulation.bank.audit_log.all_records()
+    assert records
+    for record in records:
+        if record.tx_id is None:
+            continue
+        assert record.tx_id in by_id
+        assert record.timestamp == by_id[record.tx_id].created_at.isoformat()
+
+    assert simulation.balance_history[-1][0] == (
+        simulation.processed[-1].processed_at
+    )
+
+    print("Scenario execution time tests passed")
+
+
+def test_mixed_currency_totals_use_project_exchange_rates():
+    bank = Bank(
+        "Currency Bank",
+        clock=ManualClock(datetime(2025, 1, 15, 12, 0)),
+    )
+    alice = bank.add_client("Алиса", 30, pin="1111")
+    boris = bank.add_client("Борис", 35, pin="2222")
+    bank.open_account(
+        alice.client_id,
+        "BankAccount",
+        balance=1000.0,
+        currency="USD",
+    )
+    bank.open_account(
+        boris.client_id,
+        "BankAccount",
+        balance=2000.0,
+        currency="RUB",
+    )
+
+    assert bank.convert_to_rub(1000.0, "USD") == 90_000.0
+    assert bank.get_client_balance_in_rub(alice.client_id) == 90_000.0
+    assert bank.get_total_balance_in_rub() == 92_000.0
+    ranking = bank.get_clients_ranking()
+    assert [(client.client_id, total) for client, total in ranking] == [
+        (alice.client_id, 90_000.0),
+        (boris.client_id, 2_000.0),
+    ]
+
+    simulation = BankSimulation()
+    client = simulation.clients[-1]
+    extra = simulation.bank.open_account(
+        client.client_id,
+        "BankAccount",
+        balance=1000.0,
+        currency="USD",
+    )
+    simulation.accounts[extra.account_id] = extra
+    simulation._account_clients[extra.account_id] = client.client_id
+    closed = simulation.bank.open_account(
+        client.client_id,
+        "BankAccount",
+        balance=1000.0,
+        currency="USD",
+    )
+    simulation.bank.close_account(closed.account_id)
+    assert closed.status == AccountStatus.CLOSED
+    initial_total_rub = simulation.bank.get_total_balance_in_rub()
+    simulation.run()
+
+    assert simulation.balance_history[0][1] == initial_total_rub
+    assert (
+        simulation.balance_history[-1][1]
+        == simulation.bank.get_total_balance_in_rub()
+    )
+    assert simulation.get_top_clients(3) == [
+        (client.full_name, total)
+        for client, total in simulation.bank.get_clients_ranking()[:3]
+    ]
+
+    builder = ReportBuilder(simulation)
+    client_data = builder._client_report_data(client.client_id)
+    expected_client_total = simulation.bank.get_client_balance_in_rub(
+        client.client_id
+    )
+    assert client_data["client"]["total_balance"] == expected_client_total
+    raw_client_total = sum(
+        account.get_account_info()["balance"]
+        for account in simulation.bank.get_client_accounts(client.client_id)
+        if account.status != AccountStatus.CLOSED
+    )
+    assert expected_client_total > raw_client_total
+
+    bank_data = builder._bank_report_data()
+    assert bank_data["total_balance_rub"] == (
+        simulation.bank.get_total_balance_in_rub()
+    )
+    expected_by_type = {}
+    expected_count_by_type = {}
+    for account in simulation.bank.accounts.values():
+        if account.status == AccountStatus.CLOSED:
+            continue
+        info = account.get_account_info()
+        expected_by_type[info["type"]] = (
+            expected_by_type.get(info["type"], 0.0)
+            + simulation.bank.convert_to_rub(
+                info["balance"], info["currency"]
+            )
+        )
+        expected_count_by_type[info["type"]] = (
+            expected_count_by_type.get(info["type"], 0) + 1
+        )
+    for type_name, expected in expected_by_type.items():
+        actual = bank_data["accounts_by_type"][type_name]["balance"]
+        assert abs(actual - expected) < 1e-6
+        assert (
+            bank_data["accounts_by_type"][type_name]["count"]
+            == expected_count_by_type[type_name]
+        )
+    assert abs(
+        sum(
+            bucket["balance"]
+            for bucket in bank_data["accounts_by_type"].values()
+        )
+        - bank_data["total_balance_rub"]
+    ) < 1e-6
+
+    print("Mixed currency reporting tests passed")
+
+
 if __name__ == "__main__":
     test_bank_account_active_frozen_and_negative_balance()
     test_savings_account()
@@ -1609,4 +1954,9 @@ if __name__ == "__main__":
     test_risk_frequency_uses_attempt_time_and_deduplicates()
     test_bank_night_guard_runs_on_every_queue_attempt()
     test_rounding_guards_for_large_and_integer_values()
+    test_transfer_rollback_restores_exact_premium_balance()
+    test_explicit_transfer_commission_matches_debit_and_total()
+    test_night_rejection_is_audited_and_reported_as_suspicious()
+    test_simulation_uses_scenario_time_for_processed_and_audit()
+    test_mixed_currency_totals_use_project_exchange_rates()
     print("\nВсе тесты пройдены!")

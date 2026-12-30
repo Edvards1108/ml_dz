@@ -449,7 +449,7 @@ class BankSimulation:
         if self._report is not None:
             return self._report
 
-        initial_total = sum(self.bank.get_total_balance().values())
+        initial_total = self.bank.get_total_balance_in_rub()
         self.balance_history = [
             (SIMULATION_START - timedelta(minutes=1), initial_total)
         ]
@@ -463,8 +463,10 @@ class BankSimulation:
 
             tx = batch[0]
             self.processed.append(tx)
-            total_balance = sum(self.bank.get_total_balance().values())
-            self.balance_history.append((tx.created_at, total_balance))
+            total_balance = self.bank.get_total_balance_in_rub()
+            self.balance_history.append(
+                (tx.processed_at or tx.created_at, total_balance)
+            )
 
         self._report = self.build_report()
         return self._report

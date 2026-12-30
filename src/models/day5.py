@@ -535,14 +535,17 @@ class AuditReporter:
         self.audit_log = audit_log
 
     def suspicious_operations(self) -> List[AuditRecord]:
-        """Вернуть оценки риска среднего и высокого уровня."""
+        """Вернуть оценки риска MEDIUM/HIGH и ночные отказы банка."""
         suspicious_levels = {RiskLevel.MEDIUM.name, RiskLevel.HIGH.name}
 
         return [
             record
             for record in self.audit_log.all_records()
-            if record.event == "risk_assessment"
-            and record.details.get("risk_level") in suspicious_levels
+            if (
+                record.event == "risk_assessment"
+                and record.details.get("risk_level") in suspicious_levels
+            )
+            or record.event == "night_operation_blocked"
         ]
 
     def client_risk_profile(self, client_id: str) -> Dict[str, Any]:

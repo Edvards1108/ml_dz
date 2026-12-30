@@ -15,6 +15,7 @@ from .base import (
     AbstractAccount,
     BankAccount,
     InvalidOperationError,
+    _is_finite_number,
 )
 from .day2 import SavingsAccount, PremiumAccount, InvestmentAccount
 from .day4 import Transaction, TransactionQueue, TransactionProcessor
@@ -150,8 +151,41 @@ class Bank:
                 f"Операция '{operation}' запрещена с 00:00 до 05:00"
             )
 
-    def _check_transaction_night_restriction(self, at: datetime) -> None:
-        self._check_night_restriction("проведение транзакции", at=at)
+    def _check_transaction_night_restriction(
+        self, tx: Transaction, at: datetime
+    ) -> None:
+        if not self._is_night_time(at):
+            return
+
+        operation = "проведение транзакции"
+        message = (
+            f"Транзакция {tx.tx_id} отклонена: ночной запрет на операцию "
+            f"«{operation}» (с 00:00 до 05:00)"
+        )
+        account_id = tx.sender_id or tx.recipient_id
+        client_id = (
+            self._client_id_for_account(account_id)
+            if account_id is not None
+            else None
+        )
+        self.audit_log.warning(
+            "night_operation_blocked",
+            message,
+            client_id=client_id,
+            tx_id=tx.tx_id,
+            details={
+                "reason": "ночной запрет",
+                "reasons": [RiskAnalyzer.REASON_NIGHT_OPERATION],
+                "operation": operation,
+                "tx_type": tx.tx_type.value,
+                "amount": tx.amount,
+                "currency": tx.currency,
+            },
+            timestamp=at,
+        )
+        raise NightOperationError(
+            f"Операция '{operation}' запрещена с 00:00 до 05:00"
+        )
 
     def _log_suspicious(
         self,
@@ -321,18 +355,54 @@ class Bank:
             totals[currency] = totals.get(currency, 0.0) + acc._balance
         return totals
 
+    def convert_to_rub(self, amount: float, currency: str) -> float:
+        """Перевести сумму в рубли по курсам проекта."""
+        rate = TransactionProcessor.EXCHANGE_RATES.get(currency.upper())
+        if rate is None:
+            raise InvalidOperationError(
+                f"Неподдерживаемая валюта: {currency}"
+            )
+        result = amount * rate
+        if not _is_finite_number(result):
+            raise InvalidOperationError(
+                "Сумма в рублёвом эквиваленте должна быть конечной"
+            )
+        return result
+
+    def get_client_balance_in_rub(self, client_id: str) -> float:
+        """Суммарный баланс клиента в рублях без закрытых счетов."""
+        total = 0.0
+        for account in self.get_client_accounts(client_id):
+            if account.status == AccountStatus.CLOSED:
+                continue
+            total += self.convert_to_rub(account._balance, account.currency)
+        if not _is_finite_number(total):
+            raise InvalidOperationError(
+                "Суммарный баланс клиента должен быть конечным числом"
+            )
+        return total
+
+    def get_total_balance_in_rub(self) -> float:
+        """Общий баланс банка в рублях без закрытых счетов."""
+        total = 0.0
+        for account in self.accounts.values():
+            if account.status == AccountStatus.CLOSED:
+                continue
+            total += self.convert_to_rub(account._balance, account.currency)
+        if not _is_finite_number(total):
+            raise InvalidOperationError(
+                "Общий баланс банка должен быть конечным числом"
+            )
+        return total
+
     def get_clients_ranking(self) -> List[tuple]:
         """
-        Рейтинг клиентов по суммарному балансу (по всем валютам, упрощённо).
-        Возвращает список (Client, total_balance) по убыванию.
+        Рейтинг клиентов по суммарному балансу в рублёвом эквиваленте.
+        Возвращает список (Client, total_balance_rub) по убыванию.
         """
         ranking = []
         for client in self.clients.values():
-            total = 0.0
-            for acc_id in client.account_numbers:
-                acc = self.accounts.get(acc_id)
-                if acc and acc.status != AccountStatus.CLOSED:
-                    total += acc._balance
+            total = self.get_client_balance_in_rub(client.client_id)
             ranking.append((client, total))
         ranking.sort(key=lambda x: x[1], reverse=True)
         return ranking

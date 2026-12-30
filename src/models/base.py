@@ -77,6 +77,18 @@ class AbstractAccount(ABC):
             self._balance - amount, self._balance
         )
 
+    def snapshot_balance(self) -> float:
+        """Сохранить текущий баланс для возможного отката операции."""
+        return self._balance
+
+    def restore_balance(self, balance: float) -> None:
+        """Восстановить сохранённый баланс без повторного расчёта комиссий."""
+        if not _is_finite_number(balance):
+            raise InvalidOperationError(
+                "Восстанавливаемый баланс должен быть конечным числом"
+            )
+        self._balance = balance
+
     def _check_status(self):
         if self.status == AccountStatus.FROZEN:
             raise AccountFrozenError(f"Счёт {self.account_id} заморожен")

@@ -17,6 +17,7 @@ from .base import (
     InsufficientFundsError,
     InvalidOperationError,
     _is_finite_number,
+    _same_numeric_value,
 )
 
 if TYPE_CHECKING:
@@ -69,9 +70,25 @@ class Transaction:
             raise InvalidOperationError(
                 "Комиссия транзакции должна быть конечным неотрицательным числом"
             )
-        if not _is_finite_number(amount + commission):
+        total = amount + commission
+        if not _is_finite_number(total):
             raise InvalidOperationError(
                 "Сумма транзакции с комиссией должна быть конечной"
+            )
+        if commission > 0 and _same_numeric_value(total, amount):
+            raise InvalidOperationError(
+                "Комиссия слишком мала для изменения суммы транзакции"
+            )
+        if commission != 0 and tx_type in (
+            TransactionType.DEPOSIT,
+            TransactionType.WITHDRAW,
+        ):
+            raise InvalidOperationError(
+                f"Для операции «{tx_type.value}» комиссия не предусмотрена"
+            )
+        if commission != 0 and tx_type == TransactionType.EXTERNAL:
+            raise InvalidOperationError(
+                "Комиссия внешнего перевода рассчитывается автоматически"
             )
         if (
             isinstance(priority, bool)
@@ -103,21 +120,31 @@ class Transaction:
             raise InvalidOperationError(
                 "Сумма транзакции с комиссией должна быть конечной"
             )
+        if self.commission > 0 and _same_numeric_value(total, self.amount):
+            raise InvalidOperationError(
+                "Комиссия слишком мала для изменения суммы транзакции"
+            )
         return total
 
-    def mark_failed(self, reason: str) -> None:
+    def mark_failed(
+        self, reason: str, at: Optional[datetime] = None
+    ) -> None:
         self.status = TransactionStatus.FAILED
         self.rejection_reason = reason
-        self.processed_at = datetime.now()
+        self.processed_at = at if at is not None else datetime.now()
 
-    def mark_completed(self) -> None:
+    def mark_completed(self, at: Optional[datetime] = None) -> None:
         self.status = TransactionStatus.COMPLETED
-        self.processed_at = datetime.now()
+        self.processed_at = at if at is not None else datetime.now()
 
-    def mark_cancelled(self, reason: str = "Отменена пользователем") -> None:
+    def mark_cancelled(
+        self,
+        reason: str = "Отменена пользователем",
+        at: Optional[datetime] = None,
+    ) -> None:
         self.status = TransactionStatus.CANCELLED
         self.rejection_reason = reason
-        self.processed_at = datetime.now()
+        self.processed_at = at if at is not None else datetime.now()
 
     def __lt__(self, other: "Transaction") -> bool:
         return self.priority < other.priority
@@ -217,7 +244,7 @@ class TransactionProcessor:
         audit_log: Optional[AuditLog] = None,
         client_id_resolver: Optional[Callable[[str], Optional[str]]] = None,
         clock: Optional[Callable[[], datetime]] = None,
-        attempt_guard: Optional[Callable[[datetime], None]] = None,
+        attempt_guard: Optional[Callable[[Transaction, datetime], None]] = None,
     ) -> None:
         self.accounts = accounts
         self.error_log: List[dict] = []
@@ -228,9 +255,15 @@ class TransactionProcessor:
         self._attempt_guard = attempt_guard
         self._reported_risk_tx_ids: Set[str] = set()
 
-    def _log_error(self, tx: Transaction, error: str) -> None:
+    def _log_error(
+        self,
+        tx: Transaction,
+        error: str,
+        at: Optional[datetime] = None,
+    ) -> None:
+        moment = at if at is not None else datetime.now()
         self.error_log.append({
-            "timestamp": datetime.now().isoformat(),
+            "timestamp": moment.isoformat(),
             "tx_id": tx.tx_id,
             "error": error,
         })
@@ -247,6 +280,7 @@ class TransactionProcessor:
         self,
         tx: Transaction,
         assessment: RiskAssessment,
+        at: Optional[datetime] = None,
     ) -> None:
         if self.audit_log is None:
             return
@@ -263,6 +297,7 @@ class TransactionProcessor:
             client_id=self._get_client_id(tx),
             tx_id=tx.tx_id,
             details=assessment.to_dict(),
+            timestamp=at,
         )
 
     def _audit_transaction_error(
@@ -270,6 +305,7 @@ class TransactionProcessor:
         tx: Transaction,
         error: Exception,
         final: bool,
+        at: Optional[datetime] = None,
     ) -> None:
         if self.audit_log is None:
             return
@@ -284,6 +320,7 @@ class TransactionProcessor:
                 "attempt": tx.retry_count,
                 "final": final,
             },
+            timestamp=at,
         )
 
     def _convert(self, amount: float, from_cur: str, to_cur: str) -> float:
@@ -326,7 +363,7 @@ class TransactionProcessor:
 
         # Банк передаёт сюда проверку ночного запрета для каждой попытки.
         if self._attempt_guard is not None:
-            self._attempt_guard(attempt_time)
+            self._attempt_guard(tx, attempt_time)
 
         tx.status = TransactionStatus.PROCESSING
         try:
@@ -334,13 +371,14 @@ class TransactionProcessor:
                 assessment = self.risk_analyzer.assess(tx, at=attempt_time)
 
                 if tx.tx_id not in self._reported_risk_tx_ids:
-                    self._audit_risk_assessment(tx, assessment)
+                    self._audit_risk_assessment(tx, assessment, attempt_time)
                     self._reported_risk_tx_ids.add(tx.tx_id)
 
                 if assessment.blocked:
                     tx.mark_failed(
                         "Операция заблокирована риск-анализом: "
-                        + ", ".join(assessment.reasons)
+                        + ", ".join(assessment.reasons),
+                        at=attempt_time,
                     )
                     return False
 
@@ -360,15 +398,19 @@ class TransactionProcessor:
             if tx.retry_count <= self.MAX_RETRIES:
                 tx.status = TransactionStatus.PENDING
                 message = f"Попытка {tx.retry_count}: {e}"
-                self._log_error(tx, message)
-                self._audit_transaction_error(tx, e, final=False)
+                self._log_error(tx, message, attempt_time)
+                self._audit_transaction_error(
+                    tx, e, final=False, at=attempt_time
+                )
                 return False
-            tx.mark_failed(str(e))
-            self._log_error(tx, str(e))
-            self._audit_transaction_error(tx, e, final=True)
+            tx.mark_failed(str(e), at=attempt_time)
+            self._log_error(tx, str(e), attempt_time)
+            self._audit_transaction_error(
+                tx, e, final=True, at=attempt_time
+            )
             return False
 
-        tx.mark_completed()
+        tx.mark_completed(at=attempt_time)
 
         if self.audit_log is not None:
             self.audit_log.info(
@@ -381,6 +423,7 @@ class TransactionProcessor:
                     "amount": tx.amount,
                     "currency": tx.currency,
                 },
+                timestamp=attempt_time,
             )
 
         return True
@@ -422,16 +465,45 @@ class TransactionProcessor:
         self._check_account_available(sender)
         self._check_account_available(recipient)
 
-        commission = 0.0
+        # Для обычного перевода комиссия задаётся в транзакции явно.
+        # Внешний перевод всегда получает комиссию по тарифу процессора.
+        commission = tx.commission
         if tx.tx_type == TransactionType.EXTERNAL:
             commission = tx.amount * self.EXTERNAL_COMMISSION_RATE
             if not _is_finite_number(tx.amount + commission):
                 raise InvalidOperationError(
                     "Сумма транзакции с комиссией должна быть конечной"
                 )
+            if (
+                commission > 0
+                and _same_numeric_value(tx.amount + commission, tx.amount)
+            ):
+                raise InvalidOperationError(
+                    "Комиссия слишком мала для изменения суммы транзакции"
+                )
             tx.commission = commission
 
-        total_to_debit = self._convert(tx.amount + commission, tx.currency, sender.currency)
+        principal_to_debit = self._convert(
+            tx.amount, tx.currency, sender.currency
+        )
+        if commission > 0:
+            commission_to_debit = self._convert(
+                commission, tx.currency, sender.currency
+            )
+        else:
+            commission_to_debit = 0.0
+        total_to_debit = principal_to_debit + commission_to_debit
+        if not _is_finite_number(total_to_debit):
+            raise InvalidOperationError(
+                "Сумма списания с учётом комиссии должна быть конечной"
+            )
+        if (
+            commission > 0
+            and _same_numeric_value(total_to_debit, principal_to_debit)
+        ):
+            raise InvalidOperationError(
+                "Комиссия после конвертации слишком мала для списания"
+            )
         credit_amount = self._convert(tx.amount, tx.currency, recipient.currency)
         if not self._can_withdraw(sender, total_to_debit):
             raise InsufficientFundsError(
@@ -439,17 +511,23 @@ class TransactionProcessor:
             )
 
         # Суммы обеих частей перевода уже рассчитаны и проверены.
-        # Баланс отправителя восстанавливаем, если зачисление всё же не удалось.
-        sender_balance_before = sender.get_account_info()["balance"]
-        sender.withdraw(total_to_debit)
+        # При сбое возвращаем точные снимки балансов, без обратных пересчётов.
+        sender_balance_before = sender.snapshot_balance()
+        recipient_balance_before = recipient.snapshot_balance()
         try:
+            sender.withdraw(total_to_debit)
+            actual_debit = (
+                sender_balance_before
+                - sender.get_account_info()["balance"]
+            )
+            if commission > 0 and actual_debit <= principal_to_debit:
+                raise InvalidOperationError(
+                    "Комиссия после округления баланса не удерживается"
+                )
             recipient.deposit(credit_amount)
         except Exception:
-            debited_amount = (
-                sender_balance_before - sender.get_account_info()["balance"]
-            )
-            if debited_amount > 0:
-                sender.deposit(debited_amount)
+            sender.restore_balance(sender_balance_before)
+            recipient.restore_balance(recipient_balance_before)
             raise
 
     def process_queue(self, queue: TransactionQueue, max_count: Optional[int] = None) -> List[Transaction]:

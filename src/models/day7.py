@@ -14,6 +14,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Union
 
+from .base import AccountStatus
 from .day4 import Transaction
 from .day5 import AuditReporter
 
@@ -94,9 +95,7 @@ class ReportBuilder:
             for record in self.reporter.suspicious_operations()
             if record.client_id == client_id
         ]
-        total_balance = sum(
-            account.get_account_info()["balance"] for account in accounts
-        )
+        total_balance = self.bank.get_client_balance_in_rub(client_id)
 
         return {
             "client": {
@@ -124,19 +123,24 @@ class ReportBuilder:
         accounts_by_type: Dict[str, Dict[str, float]] = {}
 
         for account in self.bank.accounts.values():
+            if account.status == AccountStatus.CLOSED:
+                continue
             account_info = account.get_account_info()
             type_name = account_info["type"]
             bucket = accounts_by_type.setdefault(
                 type_name, {"count": 0, "balance": 0.0}
             )
             bucket["count"] += 1
-            bucket["balance"] += account_info["balance"]
+            bucket["balance"] += self.bank.convert_to_rub(
+                account_info["balance"], account_info["currency"]
+            )
 
         return {
             "bank_name": self.bank.name,
             "clients_count": len(self.bank.clients),
             "accounts_count": len(self.bank.accounts),
             "total_balance": self.bank.get_total_balance(),
+            "total_balance_rub": self.bank.get_total_balance_in_rub(),
             "top_clients": [
                 {
                     "place": place,
@@ -273,6 +277,10 @@ class ReportBuilder:
         ]
         for currency, amount in sorted(data["total_balance"].items()):
             lines.append(f"  {currency}: {amount:.2f}")
+        lines.append(
+            f"  В рублёвом эквиваленте: "
+            f"{data['total_balance_rub']:.2f} RUB"
+        )
 
         lines.extend(["", "Топ-3 клиентов:"])
         for client in data["top_clients"]:
@@ -551,9 +559,14 @@ class ReportBuilder:
     def _save_account_types_chart(self, plt: Any, path: Path) -> Path:
         totals: Dict[str, float] = {}
         for account in self.bank.accounts.values():
+            if account.status == AccountStatus.CLOSED:
+                continue
             info = account.get_account_info()
             totals[info["type"]] = (
-                totals.get(info["type"], 0.0) + info["balance"]
+                totals.get(info["type"], 0.0)
+                + self.bank.convert_to_rub(
+                    info["balance"], info["currency"]
+                )
             )
 
         positive = {key: value for key, value in totals.items() if value > 0}
